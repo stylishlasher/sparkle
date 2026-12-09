@@ -2,7 +2,7 @@ use crate::config::luau::{load_config, default_config_luau};
 use crate::state::SparkleState;
 use smithay::backend::winit::{self, WinitEvent};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
-use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::calloop::{EventLoop, PostAction, timer::{Timer, TimeoutAction}};
 use smithay::utils::{Rectangle, Transform};
 use smithay::desktop::space::render_output;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
@@ -126,6 +126,10 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
     // Spawn a test client
     spawn_client();
 
+    // Initial layout arrangement
+    state.arrange_current_workspace();
+    state.apply_layout_to_windows();
+
     // Insert winit event source
     event_loop.handle().insert_source(winit, move |event, _, state| {
         match event {
@@ -139,11 +143,16 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
                     None,
                     None,
                 );
+                state.arrange_current_workspace();
+                state.apply_layout_to_windows();
             }
             WinitEvent::Input(event) => state.process_input_event(event),
             WinitEvent::Redraw => {
                 let size = backend.window_size();
                 let damage = Rectangle::from_size(size);
+
+                // Tick animation
+                state.tick_animation();
 
                 {
                     let (renderer, mut framebuffer) = backend.bind().unwrap();
@@ -189,6 +198,15 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
             _ => (),
         };
     })?;
+
+    // Add a timer for animation tick (60fps)
+    event_loop.handle().insert_source(
+        Timer::from_duration(Duration::from_millis(16)),
+        move |_, _, state| {
+            state.tick_animation();
+            TimeoutAction::ToDuration(Duration::from_millis(16))
+        },
+    )?;
 
     info!("Entering main event loop");
     event_loop.run(None, &mut state, move |_| {})?;

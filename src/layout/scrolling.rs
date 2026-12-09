@@ -1,73 +1,86 @@
-use super::{LayoutEngine, LayoutMode, WindowGeometry};
-use std::collections::HashMap;
+use super::{KeyAction, LayoutEngine, LayoutMode, Rect, ScrollingColumn, ScrollingState, WindowGeometry, WorkspaceLayout};
+use std::time::Duration;
 
 #[derive(Debug)]
-pub struct ScrollingLayout {
-    windows: HashMap<String, WindowGeometry>,
-    focused: Option<String>,
-    camera_x: f32,
-    column_width: u32,
-    gap: u32,
-}
+pub struct ScrollingLayout;
 
 impl ScrollingLayout {
     pub fn new() -> Self {
-        Self {
-            windows: HashMap::new(),
-            focused: None,
-            camera_x: 0.0,
-            column_width: 800,
-            gap: 10,
-        }
+        Self
     }
 
-    fn calculate_layout(&self, output_size: (u32, u32), window_ids: &[String]) -> HashMap<String, WindowGeometry> {
-        let mut result = HashMap::new();
-        let (width, height) = output_size;
-        let count = window_ids.len();
+    const COLUMN_WIDTHS: [f32; 4] = [1.0 / 3.0, 1.0 / 2.0, 2.0 / 3.0, 1.0];
 
-        if count == 0 {
-            return result;
-        }
-
-        let total_content_width = count as u32 * self.column_width + (count.saturating_sub(1) as u32) * self.gap;
-        let max_camera_x = (total_content_width as f32 - width as f32).max(0.0);
-        let camera_x = self.camera_x.clamp(0.0, max_camera_x);
-
-        for (i, id) in window_ids.iter().enumerate() {
-            let x = (i as u32 * self.column_width + i as u32 * self.gap) as i32 - camera_x as i32;
-            result.insert(id.clone(), WindowGeometry {
-                x,
-                y: 0,
-                width: self.column_width,
-                height,
-            });
-        }
-
-        result
+    fn get_window_column(state: &ScrollingState, window_id: &str) -> Option<usize> {
+        state.columns.iter().position(|c| c.windows.contains(&window_id.to_string()))
     }
 
-    pub fn scroll_to_window(&mut self, window_index: usize, output_width: u32) {
-        let target_x = window_index as f32 * (self.column_width + self.gap) as f32;
-        let max_camera_x = (target_x + self.column_width as f32 - output_width as f32).max(0.0);
-        self.camera_x = target_x.min(max_camera_x);
-    }
-}
-
-impl Default for ScrollingLayout {
-    fn default() -> Self {
-        Self::new()
+    fn ensure_window_in_column(state: &mut ScrollingState, window_id: &str) {
+        if Self::get_window_column(state, window_id).is_none() {
+            // Add to first column or create new
+            if state.columns.is_empty() {
+                state.columns.push(ScrollingColumn {
+                    windows: vec![window_id.to_string()],
+                    x: 0.0,
+                });
+            } else {
+                state.columns[0].windows.push(window_id.to_string());
+            }
+        }
     }
 }
 
 impl LayoutEngine for ScrollingLayout {
-    fn arrange(&mut self, output_size: (u32, u32), windows: &mut [(&str, &mut WindowGeometry)]) {
+    fn arrange(&mut self, output_size: (u32, u32), windows: &mut [(&str, &mut WindowGeometry)], workspace: &mut WorkspaceLayout, gap: u32) {
         let window_ids: Vec<String> = windows.iter().map(|(id, _)| id.to_string()).collect();
-        let layout = self.calculate_layout(output_size, &window_ids);
+        
+        if window_ids.is_empty() {
+            return;
+        }
 
-        for (id, geom) in windows {
-            if let Some(new_geom) = layout.get(*id) {
-                **geom = new_geom.clone();
+        let mut state = workspace.get_scrolling_state();
+        state.gap = gap;
+        
+        // Ensure all windows are in columns
+        for id in &window_ids {
+            Self::ensure_window_in_column(state, id);
+        }
+        
+        // Calculate column width from focused window's column or use default
+        let (width, height) = output_size;
+        let gap_f = gap as f32;
+        let col_width = width as f32 * state.column_width;
+        
+        // Position columns
+        let mut x = gap_f / 2.0;
+        for column in &mut state.columns {
+            column.x = x;
+            
+            // Position windows in this column vertically
+            let mut y = gap_f / 2.0;
+            for win_id in &column.windows {
+                if let Some((_, geom)) = windows.iter_mut().find(|(w_id, _)| *w_id == win_id) {
+                    let target = Rect::new(
+                        x - state.camera_x,
+                        y,
+                        col_width - gap_f,
+                        height as f32 - gap_f,
+                    );
+                    geom.set_target(target);
+                    y += height as f32 - gap_f + gap_f;
+                }
+            }
+            x += col_width + gap_f;
+        }
+        
+        // Auto-scroll to focused window - get focused_id before mutable borrow
+        let focused_id = workspace.focused_window.clone();
+        if let Some(focused_id) = focused_id {
+            let state = workspace.get_scrolling_state();
+            if let Some(col_idx) = Self::get_window_column(state, &focused_id) {
+                let target_camera = state.columns[col_idx].x - (width as f32 - col_width) / 2.0;
+                let max_camera = x - width as f32;
+                state.camera_x = target_camera.clamp(0.0, max_camera.max(0.0));
             }
         }
     }
@@ -80,24 +93,137 @@ impl LayoutEngine for ScrollingLayout {
         // No-op for same mode
     }
 
-    fn add_window(&mut self, id: String, geometry: WindowGeometry) {
-        self.windows.insert(id, geometry);
+    fn add_window(&mut self, id: String, geometry: WindowGeometry, workspace: &mut WorkspaceLayout) {
+        workspace.windows.insert(id.clone(), geometry);
+        let state = workspace.get_scrolling_state();
+        Self::ensure_window_in_column(state, &id);
     }
 
-    fn remove_window(&mut self, id: &str) {
-        self.windows.remove(id);
-        if self.focused.as_deref() == Some(id) {
-            self.focused = None;
+    fn remove_window(&mut self, id: &str, workspace: &mut WorkspaceLayout) {
+        workspace.windows.remove(id);
+        if workspace.focused_window.as_deref() == Some(id) {
+            workspace.focused_window = None;
+        }
+        let state = workspace.get_scrolling_state();
+        for column in &mut state.columns {
+            column.windows.retain(|w| w != id);
+        }
+        // Remove empty columns
+        state.columns.retain(|c| !c.windows.is_empty());
+    }
+
+    fn focus_window(&mut self, id: Option<String>, workspace: &mut WorkspaceLayout) {
+        workspace.focused_window = id.clone();
+        if let Some(id) = id {
+            let state = workspace.get_scrolling_state();
+            Self::ensure_window_in_column(state, &id);
         }
     }
 
-    fn focus_window(&mut self, id: Option<String>) {
-        if let Some(ref id) = id {
-            if let Some(index) = self.windows.keys().position(|k| k == id) {
-                self.focused = Some(id.clone());
+    fn handle_key(&mut self, key: KeyAction, output_size: (u32, u32), workspace: &mut WorkspaceLayout, _gap: u32) -> bool {
+        // Get focused window first without borrowing state
+        let focused = workspace.focused_window.clone();
+        
+        // Now get state mutably
+        let state = workspace.get_scrolling_state();
+        
+        match key {
+            KeyAction::FocusLeft => {
+                if let Some(focused_id) = focused {
+                    if let Some(col_idx) = Self::get_window_column(state, &focused_id) {
+                        if col_idx > 0 {
+                            if let Some(next_win) = state.columns[col_idx - 1].windows.last() {
+                                workspace.focused_window = Some(next_win.clone());
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
-        } else {
-            self.focused = None;
+            KeyAction::FocusRight => {
+                if let Some(focused_id) = focused {
+                    if let Some(col_idx) = Self::get_window_column(state, &focused_id) {
+                        if col_idx + 1 < state.columns.len() {
+                            if let Some(next_win) = state.columns[col_idx + 1].windows.first() {
+                                workspace.focused_window = Some(next_win.clone());
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            KeyAction::FocusUp => {
+                if let Some(focused_id) = focused {
+                    if let Some(col_idx) = Self::get_window_column(state, &focused_id) {
+                        let column = &state.columns[col_idx];
+                        if let Some(idx) = column.windows.iter().position(|w| w == &focused_id) {
+                            if idx > 0 {
+                                workspace.focused_window = Some(column.windows[idx - 1].clone());
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            KeyAction::FocusDown => {
+                if let Some(focused_id) = focused {
+                    if let Some(col_idx) = Self::get_window_column(state, &focused_id) {
+                        let column = &state.columns[col_idx];
+                        if let Some(idx) = column.windows.iter().position(|w| w == &focused_id) {
+                            if idx + 1 < column.windows.len() {
+                                workspace.focused_window = Some(column.windows[idx + 1].clone());
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            KeyAction::NewColumn => {
+                if let Some(focused_id) = focused {
+                    if let Some(col_idx) = Self::get_window_column(state, &focused_id) {
+                        // Find position first to avoid borrow issues
+                        let pos = state.columns[col_idx].windows.iter().position(|w| w == &focused_id);
+                        if let Some(pos) = pos {
+                            let win = state.columns[col_idx].windows.remove(pos);
+                            state.columns.push(ScrollingColumn {
+                                windows: vec![win],
+                                x: 0.0,
+                            });
+                            return true;
+                        }
+                    }
+                }
+            }
+            KeyAction::AddToColumn => {
+                // Already handled by focus - new windows go to current column
+            }
+            KeyAction::NextColumnWidth => {
+                let current = state.column_width;
+                let idx = Self::COLUMN_WIDTHS.iter().position(|&w| (w - current).abs() < 0.001).unwrap_or(0);
+                state.column_width = Self::COLUMN_WIDTHS[(idx + 1) % Self::COLUMN_WIDTHS.len()];
+                return true;
+            }
+            KeyAction::PanLeft => {
+                state.camera_x = (state.camera_x - output_size.0 as f32 * 0.1).max(0.0);
+                return true;
+            }
+            KeyAction::PanRight => {
+                let max_camera = state.columns.last().map(|c| c.x).unwrap_or(0.0);
+                state.camera_x = (state.camera_x + output_size.0 as f32 * 0.1).min(max_camera);
+                return true;
+            }
+            _ => {}
         }
+        false
+    }
+
+    fn animate(&mut self, windows: &mut [(&str, &mut WindowGeometry)], duration: Duration) -> bool {
+        let mut any_animating = false;
+        for (_, geom) in windows.iter_mut() {
+            if geom.animate(duration) {
+                any_animating = true;
+            }
+        }
+        any_animating
     }
 }

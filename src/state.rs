@@ -1,5 +1,5 @@
 use crate::config::luau::Config;
-use crate::layout::{LayoutEngine, LayoutMode, WindowGeometry, WorkspaceLayout, create_layout};
+use crate::layout::{KeyAction, LayoutEngine, LayoutMode, WindowGeometry, WorkspaceLayout, create_layout};
 use smithay::backend::renderer::{
     damage::OutputDamageTracker,
 };
@@ -8,7 +8,7 @@ use smithay::backend::input::{
     KeyboardKeyEvent, PointerButtonEvent, PointerAxisEvent, AbsolutePositionEvent,
     ButtonState, Axis, AxisSource,
 };
-use smithay::desktop::{space::Space, Window};
+use smithay::desktop::{space::Space, Window, WindowSurfaceType};
 use smithay::input::{Seat, SeatState};
 use smithay::output::{Output};
 use smithay::reexports::calloop::{EventLoop, Interest, LoopSignal, Mode as CalloopMode, PostAction, generic::Generic};
@@ -17,7 +17,7 @@ use smithay::reexports::wayland_server::{
     Display, DisplayHandle,
     protocol::wl_surface::WlSurface,
 };
-use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
+use smithay::utils::{Logical, Point, Size, Transform};
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
@@ -26,8 +26,10 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::socket::ListeningSocketSource;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
-use tracing::info;
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+const ANIMATION_DURATION: Duration = Duration::from_millis(180);
 
 pub struct SparkleState {
     pub start_time: Instant,
@@ -55,6 +57,17 @@ pub struct SparkleState {
     pub layout_engine: Box<dyn LayoutEngine>,
     pub workspaces: Vec<WorkspaceLayout>,
     pub current_workspace: usize,
+    
+    // Animation state
+    pub animating: bool,
+    pub last_animation: Instant,
+    
+    // Key repeat handling
+    pub pressed_keys: HashMap<u32, Instant>,
+    
+    // Window ID mapping: maps window pointer to stable ID
+    pub window_ids: HashMap<*const Window, String>,
+    pub next_window_id: u64,
 }
 
 impl SparkleState {
@@ -117,6 +130,11 @@ impl SparkleState {
             layout_engine,
             workspaces: vec![WorkspaceLayout::default(); 10],
             current_workspace: 0,
+            animating: false,
+            last_animation: Instant::now(),
+            pressed_keys: HashMap::new(),
+            window_ids: HashMap::new(),
+            next_window_id: 1,
         })
     }
 
@@ -143,39 +161,77 @@ impl SparkleState {
         Ok(socket_name)
     }
 
-    pub fn current_workspace_layout(&mut self) -> &mut WorkspaceLayout {
-        &mut self.workspaces[self.current_workspace]
+    /// Get or assign a stable ID for a window
+    fn get_window_id(&mut self, window: &Window) -> String {
+        let ptr = window as *const Window;
+        if let Some(id) = self.window_ids.get(&ptr) {
+            return id.clone();
+        }
+        let id = format!("win-{}", self.next_window_id);
+        self.next_window_id += 1;
+        self.window_ids.insert(ptr, id.clone());
+        id
+    }
+
+    /// Remove window ID mapping when window is closed
+    fn remove_window_id(&mut self, window: &Window) {
+        let ptr = window as *const Window;
+        self.window_ids.remove(&ptr);
     }
 
     pub fn switch_layout_mode(&mut self) {
+        // Save current layout state before switching
+        self.arrange_current_workspace();
+        
         self.layout_mode = self.layout_mode.next();
         self.layout_engine = create_layout(self.layout_mode);
         info!("Switched to layout mode: {}", self.layout_mode.name());
-
-        // Re-arrange current workspace
+        
+        // Re-arrange current workspace with new layout engine
         self.arrange_current_workspace();
     }
 
     pub fn arrange_current_workspace(&mut self) {
-        // Get output size first
         let output_size = self.get_primary_output_size();
+        let gap = self.config.gap;
         
-        // Collect window IDs and geometries
-        let mut window_data: Vec<(String, WindowGeometry)> = {
-            let workspace = self.current_workspace_layout();
-            workspace.windows.iter().map(|(id, geom)| (id.clone(), geom.clone())).collect()
+        // Step 1: Collect window IDs from space (without holding workspace mutably)
+        let mut window_ids = Vec::new();
+        let windows: Vec<Window> = self.space.elements().cloned().collect();
+        for window in &windows {
+            window_ids.push(self.get_window_id(window));
+        }
+        
+        // Step 2: Sync workspace windows with space
+        {
+            let workspace = &mut self.workspaces[self.current_workspace];
+            
+            for id in &window_ids {
+                if !workspace.windows.contains_key(id) {
+                    workspace.windows.insert(id.clone(), WindowGeometry::new(0, 0, 800, 600));
+                }
+            }
+            
+            // Remove windows that no longer exist
+            workspace.windows.retain(|id, _| window_ids.contains(id));
+        }
+        
+        // Step 3: Collect window geometries for layout engine (owned data)
+        let mut window_entries: Vec<(String, WindowGeometry)> = {
+            let workspace = &mut self.workspaces[self.current_workspace];
+            workspace.windows.iter()
+                .map(|(id, geom)| (id.clone(), geom.clone()))
+                .collect()
         };
         
-        // Calculate layout using current layout engine
-        // We need to create mutable references from the owned data
-        let mut window_refs: Vec<(&str, &mut WindowGeometry)> = window_data.iter_mut().map(|(id, geom)| (id.as_str(), geom)).collect();
-        self.layout_engine.arrange(output_size, &mut window_refs);
+        // Step 4: Convert to refs for layout engine
+        let mut window_refs: Vec<_> = window_entries.iter_mut()
+            .map(|(id, geom)| (id.as_str(), geom))
+            .collect();
         
-        // Write back changes
-        let workspace = self.current_workspace_layout();
-        for (id, geom) in window_data {
-            workspace.windows.insert(id, geom);
-        }
+        // Step 5: Run layout engine - get workspace mutably, then layout_engine
+        let workspace = &mut self.workspaces[self.current_workspace];
+        self.layout_engine.arrange(output_size, &mut window_refs, workspace, gap);
     }
 
     fn get_primary_output_size(&self) -> (u32, u32) {
@@ -189,19 +245,90 @@ impl SparkleState {
             .unwrap_or((1920, 1080))
     }
 
+    pub fn apply_layout_to_windows(&mut self) {
+        // Step 1: Collect all window data we need
+        // First, get the workspace data we need (window IDs -> geometry)
+        let workspace_geoms: HashMap<String, (i32, i32, u32, u32)> = {
+            let workspace = &mut self.workspaces[self.current_workspace];
+            workspace.windows.iter()
+                .map(|(id, geom)| (id.clone(), geom.rect().to_ints()))
+                .collect()
+        };
+        
+        // Step 2: Apply geometry to actual windows in space
+        // Collect windows first, then apply
+        let windows: Vec<Window> = self.space.elements().cloned().collect();
+        for window in windows {
+            let id = self.get_window_id(&window);
+            if let Some((x, y, w, h)) = workspace_geoms.get(&id) {
+                let loc = Point::from((*x, *y));
+                let size = Size::from((*w as i32, *h as i32));
+                
+                // Map window to calculated position
+                self.space.map_element(window.clone(), loc, true);
+                
+                // Send configure to client
+                if let Some(toplevel) = window.toplevel() {
+                    toplevel.with_pending_state(|state| {
+                        state.size = Some(size);
+                    });
+                    toplevel.send_pending_configure();
+                }
+            }
+        }
+        
+        self.space.refresh();
+    }
+
+    pub fn tick_animation(&mut self) -> bool {
+        let now = Instant::now();
+        if now.duration_since(self.last_animation) < Duration::from_millis(16) {
+            return self.animating;
+        }
+        self.last_animation = now;
+        
+        // Animate windows - collect window refs first, then borrow layout_engine
+        let mut window_refs: Vec<_> = {
+            let workspace = &mut self.workspaces[self.current_workspace];
+            workspace.windows.iter_mut()
+                .map(|(id, geom)| (id.as_str(), geom))
+                .collect()
+        };
+        
+        // Borrow layout_engine separately
+        self.animating = self.layout_engine.animate(&mut window_refs, ANIMATION_DURATION);
+        
+        if self.animating {
+            // Re-apply layout to windows during animation
+            self.apply_layout_to_windows();
+        }
+        
+        self.animating
+    }
+
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
         use smithay::utils::SERIAL_COUNTER;
 
         match event {
             InputEvent::Keyboard { event, .. } => {
+                let keycode = KeyboardKeyEvent::key_code(&event);
+                let state = KeyboardKeyEvent::state(&event);
+                
+                if state == smithay::backend::input::KeyState::Pressed {
+                    self.pressed_keys.insert(keycode.into(), Instant::now());
+                    self.handle_keyboard_shortcut(keycode.into());
+                } else {
+                    self.pressed_keys.remove(&keycode.into());
+                }
+
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time(&event);
 
                 self.seat.get_keyboard().unwrap().input::<(), _>(
                     self,
-                    KeyboardKeyEvent::key_code(&event).into(),
-                    KeyboardKeyEvent::state(&event),
+                    keycode.into(),
+                    state,
                     serial,
                     time,
                     |_, _, _| smithay::input::keyboard::FilterResult::Forward,
@@ -321,10 +448,167 @@ impl SparkleState {
         }
     }
 
+    fn handle_keyboard_shortcut(&mut self, keycode: u32) {
+        // Get current modifiers
+        let modifiers = self.seat.get_keyboard().unwrap().modifier_state();
+        
+        let is_super = modifiers.logo;
+        let is_shift = modifiers.shift;
+        let is_ctrl = modifiers.ctrl;
+        let is_alt = modifiers.alt;
+
+        match (keycode, is_super, is_shift, is_ctrl, is_alt) {
+            // Super + Return: Spawn terminal
+            (36, true, false, false, false) => {
+                self.spawn_terminal();
+            }
+            // Super + Q: Close window
+            (24, true, false, false, false) => {
+                self.close_focused_window();
+            }
+            // Super + Insert: Switch layout mode
+            (118, true, false, false, false) => {
+                self.switch_layout_mode();
+            }
+            // Super + 1-9: Switch workspace
+            (10..=19, true, false, false, false) => {
+                let ws = (keycode - 10) as usize;
+                if ws < self.workspaces.len() {
+                    self.switch_workspace(ws);
+                }
+            }
+            // Super + Shift + 1-9: Move window to workspace
+            (10..=19, true, true, false, false) => {
+                let ws = (keycode - 10) as usize;
+                if ws < self.workspaces.len() {
+                    self.move_window_to_workspace(ws);
+                }
+            }
+            // Layout-specific keys
+            _ => {
+                let action = self.keycode_to_action(keycode, is_super, is_shift, is_ctrl, is_alt);
+                if let Some(action) = action {
+                    let output_size = self.get_primary_output_size();
+                    let gap = self.config.gap;
+                    // Get workspace, call handle_key, then arrange if needed
+                    let workspace = &mut self.workspaces[self.current_workspace];
+                    if self.layout_engine.handle_key(action, output_size, workspace, gap) {
+                        self.arrange_current_workspace();
+                    }
+                }
+            }
+        }
+    }
+
+    fn keycode_to_action(&self, keycode: u32, super_: bool, shift: bool, ctrl: bool, alt: bool) -> Option<KeyAction> {
+        if !super_ {
+            return None;
+        }
+
+        // Use explicit keycodes to avoid conflicts
+        // Keycodes from xkbcommon (Linux evdev keycodes)
+        match (keycode, shift, ctrl, alt) {
+            // Focus movement: Super + h/j/k/l (keycodes 43, 44, 45, 46)
+            (43, false, false, false) => Some(KeyAction::FocusLeft),      // h
+            (44, false, false, false) => Some(KeyAction::FocusDown),       // j
+            (45, false, false, false) => Some(KeyAction::FocusUp),         // k
+            (46, false, false, false) => Some(KeyAction::FocusRight),      // l
+            
+            // Swap windows: Super + Shift + h/j/k/l
+            (43, true, false, false) => Some(KeyAction::SwapLeft),
+            (44, true, false, false) => Some(KeyAction::SwapDown),
+            (45, true, false, false) => Some(KeyAction::SwapUp),
+            (46, true, false, false) => Some(KeyAction::SwapRight),
+            
+            // Resize main (tiling): Super + Shift + =/-
+            // = is keycode 61, - is keycode 45 (but with Shift it's different)
+            // Use Ctrl+Shift+45 for ResizeMainSmaller to avoid conflict with SwapUp (Shift+45)
+            (61, true, false, false) => Some(KeyAction::ResizeMainLarger),    // Super+Shift+=
+            (45, true, true, false) => Some(KeyAction::ResizeMainSmaller),   // Super+Ctrl+Shift+- (minus)
+            
+            // Scrolling specific: Super + n/c
+            (57, false, false, false) => Some(KeyAction::NewColumn),        // n
+            (49, false, false, false) => Some(KeyAction::NextColumnWidth),  // c
+            
+            // Infinite specific: Super + Arrow keys
+            (80, false, false, false) => Some(KeyAction::PanLeft),      // Left arrow
+            (83, false, false, false) => Some(KeyAction::PanRight),     // Right arrow
+            (82, false, false, false) => Some(KeyAction::PanUp),        // Up arrow
+            (81, false, false, false) => Some(KeyAction::PanDown),      // Down arrow
+            (61, false, false, false) => Some(KeyAction::ZoomIn),       // Super+=
+            (45, false, true, false) => Some(KeyAction::ZoomOut),       // Super+Ctrl+- (avoid conflict with FocusUp)
+            (11, false, false, false) => Some(KeyAction::ResetView),    // Super+0
+            
+            _ => None,
+        }
+    }
+
+    fn spawn_terminal(&self) {
+        let terminal = self.config.terminal.clone();
+        std::process::Command::new(&terminal)
+            .spawn()
+            .ok();
+    }
+
+    fn close_focused_window(&mut self) {
+        let focused_id = self.workspaces[self.current_workspace].focused_window.clone();
+        if let Some(id) = focused_id {
+            // Find the window pointer - collect windows first to avoid borrow issues
+            let windows: Vec<Window> = self.space.elements().cloned().collect();
+            let mut window_ptr: Option<*const Window> = None;
+            for window in &windows {
+                if self.get_window_id(window) == id {
+                    window_ptr = Some(window as *const Window);
+                    break;
+                }
+            }
+            
+            if let Some(ptr) = window_ptr {
+                // Find and close the window
+                for window in &windows {
+                    if window as *const Window == ptr {
+                        window.toplevel().unwrap().send_close();
+                        self.remove_window_id(window);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn switch_workspace(&mut self, ws: usize) {
+        if ws != self.current_workspace && ws < self.workspaces.len() {
+            // Save current layout state
+            self.arrange_current_workspace();
+            
+            self.current_workspace = ws;
+            
+            // Apply new workspace layout
+            self.arrange_current_workspace();
+            self.apply_layout_to_windows();
+        }
+    }
+
+    fn move_window_to_workspace(&mut self, ws: usize) {
+        if ws >= self.workspaces.len() {
+            return;
+        }
+        
+        let focused = self.workspaces[self.current_workspace].focused_window.clone();
+        if let Some(id) = focused {
+            // Remove from current workspace
+            self.workspaces[self.current_workspace].windows.remove(&id);
+            
+            // Add to target workspace
+            self.workspaces[ws].windows.insert(id.clone(), WindowGeometry::new(0, 0, 800, 600));
+            self.workspaces[ws].focused_window = Some(id.clone());
+        }
+    }
+
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
         self.space.element_under(pos).and_then(|(window, location)| {
             window
-                .surface_under(pos - location.to_f64(), smithay::desktop::WindowSurfaceType::ALL)
+                .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
                 .map(|(s, p)| (s, (p + location).to_f64()))
         })
     }
