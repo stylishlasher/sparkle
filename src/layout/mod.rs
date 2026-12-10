@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use smithay::utils::{Logical, Rectangle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayoutMode {
@@ -186,7 +187,7 @@ impl WorkspaceLayout {
 }
 
 pub trait LayoutEngine {
-    fn arrange(&mut self, output_size: (u32, u32), windows: &mut [(&str, &mut WindowGeometry)], workspace: &mut WorkspaceLayout, gap: u32);
+    fn arrange(&mut self, output_size: (u32, u32), windows: &mut [(&str, &mut WindowGeometry)], workspace: &mut WorkspaceLayout, gap: u32, usable_area: Option<Rectangle<i32, Logical>>);
     fn mode(&self) -> LayoutMode;
     fn set_mode(&mut self, mode: LayoutMode);
     fn add_window(&mut self, id: String, geometry: WindowGeometry, workspace: &mut WorkspaceLayout);

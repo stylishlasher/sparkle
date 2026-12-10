@@ -1,6 +1,7 @@
 use super::{KeyAction, LayoutEngine, LayoutMode, Rect, WindowGeometry, WorkspaceLayout};
 use std::collections::HashMap;
 use std::time::Duration;
+use smithay::utils::{Logical, Rectangle};
 
 #[derive(Debug)]
 pub struct InfiniteLayout;
@@ -38,8 +39,15 @@ impl InfiniteLayout {
 }
 
 impl LayoutEngine for InfiniteLayout {
-    fn arrange(&mut self, output_size: (u32, u32), windows: &mut [(&str, &mut WindowGeometry)], workspace: &mut WorkspaceLayout, _gap: u32) {
+    fn arrange(&mut self, output_size: (u32, u32), windows: &mut [(&str, &mut WindowGeometry)], workspace: &mut WorkspaceLayout, _gap: u32, usable_area: Option<Rectangle<i32, Logical>>) {
         let state = workspace.get_infinite_state();
+        
+        // Use usable_area if available, otherwise use full output_size
+        let effective_size = if let Some(area) = usable_area {
+            (area.size.w as u32, area.size.h as u32)
+        } else {
+            output_size
+        };
         
         // Ensure all windows have world positions
         for (id, _) in windows.iter() {
@@ -66,7 +74,7 @@ impl LayoutEngine for InfiniteLayout {
                     state.camera_x,
                     state.camera_y,
                     state.zoom,
-                    output_size,
+                    effective_size,
                 );
                 geom.set_target(screen_pos);
             }

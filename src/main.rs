@@ -1,8 +1,8 @@
-use crate::config::luau::{load_config, default_config_luau};
+use crate::config::luau::{load_config, default_config_luau, execute_autostart};
 use crate::state::SparkleState;
 use smithay::backend::winit::{self, WinitEvent};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
-use smithay::reexports::calloop::{EventLoop, PostAction, timer::{Timer, TimeoutAction}};
+use smithay::reexports::calloop::{EventLoop, timer::{Timer, TimeoutAction}};
 use smithay::utils::{Rectangle, Transform};
 use smithay::desktop::space::render_output;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
@@ -91,7 +91,10 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
     let (mut backend, winit) = winit::init::<GlesRenderer>()?;
 
     // Create compositor state
-    let mut state = SparkleState::new(config, &mut event_loop, display)?;
+    let mut state = SparkleState::new(config.clone(), &mut event_loop, display)?;
+
+    // Execute autostart commands
+    execute_autostart(&config);
 
     // Set WAYLAND_DISPLAY to our socket name, so child processes connect to Sparkle
     unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
@@ -130,6 +133,9 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
     state.arrange_current_workspace();
     state.apply_layout_to_windows();
 
+    // Track known window IDs to detect new windows
+    let mut known_window_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
     // Insert winit event source
     event_loop.handle().insert_source(winit, move |event, _, state| {
         match event {
@@ -153,6 +159,16 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
 
                 // Tick animation
                 state.tick_animation();
+
+                // Register new toplevels for foreign toplevel list
+                let windows: Vec<_> = state.space.elements().cloned().collect();
+                for window in windows {
+                    let window_id = state.get_window_id(&window);
+                    if !known_window_ids.contains(&window_id) {
+                        known_window_ids.insert(window_id.clone());
+                        state.register_toplevel(&window);
+                    }
+                }
 
                 {
                     let (renderer, mut framebuffer) = backend.bind().unwrap();

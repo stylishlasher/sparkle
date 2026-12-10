@@ -1,6 +1,7 @@
 use crate::layout::LayoutMode;
 use mlua::{Lua, Table, Value};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tracing::info;
 
 #[derive(Debug, Clone)]
@@ -12,6 +13,7 @@ pub struct Config {
     pub border_width: u32,
     pub focused_border_color: String,
     pub unfocused_border_color: String,
+    pub autostart: Vec<String>,
 }
 
 impl Default for Config {
@@ -24,8 +26,14 @@ impl Default for Config {
             border_width: 2,
             focused_border_color: "#89b4fa".to_string(),
             unfocused_border_color: "#313244".to_string(),
+            autostart: vec!["serpantinumd start".to_string()],
         }
     }
+}
+
+/// Tracks which autostart commands have been executed to prevent re-running on hot-reload
+lazy_static::lazy_static! {
+    static ref AUTOSTART_EXECUTED: Mutex<std::collections::HashSet<String>> = Mutex::new(std::collections::HashSet::new());
 }
 
 pub fn load_config() -> anyhow::Result<Config> {
@@ -49,6 +57,22 @@ pub fn load_config() -> anyhow::Result<Config> {
     }
 
     Ok(config)
+}
+
+/// Execute autostart commands, skipping those already executed
+pub fn execute_autostart(config: &Config) {
+    let mut executed = AUTOSTART_EXECUTED.lock().unwrap();
+    for cmd in &config.autostart {
+        if !executed.contains(cmd) {
+            info!("Executing autostart command: {}", cmd);
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .spawn()
+                .ok();
+            executed.insert(cmd.clone());
+        }
+    }
 }
 
 fn get_config_path() -> PathBuf {
@@ -97,6 +121,11 @@ fn parse_config_table(lua: &Lua, table: Table) -> anyhow::Result<Config> {
         config.unfocused_border_color = val;
     }
 
+    // Parse autostart array
+    if let Ok(autostart) = table.get::<String, Vec<String>>("autostart".to_string()) {
+        config.autostart = autostart;
+    }
+
     // Parse keybindings
     if let Ok(bindings) = table.get::<String, Table>("bindings".to_string()) {
         for pair in bindings.pairs::<String, Value>() {
@@ -136,6 +165,13 @@ config = {
     -- Border colors (hex format)
     focused_border_color = "#89b4fa",
     unfocused_border_color = "#313244",
+
+    -- Autostart commands (run once at startup, not on hot-reload)
+    autostart = {
+        "serpantinumd start",
+        -- "waybar",
+        -- "nm-applet --indicator",
+    },
 
     -- Key bindings
     bindings = {

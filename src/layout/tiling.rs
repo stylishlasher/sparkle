@@ -1,5 +1,6 @@
 use super::{KeyAction, LayoutEngine, LayoutMode, Rect, TilingNode, WindowGeometry, WorkspaceLayout};
 use std::time::Duration;
+use smithay::utils::{Logical, Rectangle};
 
 #[derive(Debug)]
 pub struct TilingLayout;
@@ -157,7 +158,7 @@ impl TilingLayout {
 }
 
 impl LayoutEngine for TilingLayout {
-    fn arrange(&mut self, output_size: (u32, u32), windows: &mut [(&str, &mut WindowGeometry)], workspace: &mut WorkspaceLayout, gap: u32) {
+    fn arrange(&mut self, output_size: (u32, u32), windows: &mut [(&str, &mut WindowGeometry)], workspace: &mut WorkspaceLayout, gap: u32, usable_area: Option<Rectangle<i32, Logical>>) {
         let window_ids: Vec<String> = windows.iter().map(|(id, _)| id.to_string()).collect();
         
         if window_ids.is_empty() {
@@ -166,14 +167,21 @@ impl LayoutEngine for TilingLayout {
             return;
         }
 
+        // Use usable_area if available, otherwise use full output_size
+        let effective_size = if let Some(area) = usable_area {
+            (area.size.w as u32, area.size.h as u32)
+        } else {
+            output_size
+        };
+        
         let mut state = workspace.get_tiling_state();
         
         // Update or build tree
-        Self::update_tree(&mut state.root, &window_ids, output_size, gap);
+        Self::update_tree(&mut state.root, &window_ids, effective_size, gap);
         
         // If tree was None, build it
         if state.root.is_none() {
-            state.root = Some(Self::build_tree(&window_ids, output_size, gap));
+            state.root = Some(Self::build_tree(&window_ids, effective_size, gap));
         }
         
         // Collect leaf rectangles and animate windows to them

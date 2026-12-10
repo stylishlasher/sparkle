@@ -17,10 +17,13 @@ use smithay::reexports::wayland_server::{
     Display, DisplayHandle,
     protocol::wl_surface::WlSurface,
 };
-use smithay::utils::{Logical, Point, Size, Transform};
-use smithay::wayland::compositor::{CompositorClientState, CompositorState};
+use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
+use smithay::desktop::layer_map_for_output;
+use smithay::wayland::compositor::{CompositorClientState, CompositorState, with_states};
+use smithay::wayland::foreign_toplevel_list::{ForeignToplevelListHandler, ForeignToplevelListState, ForeignToplevelHandle};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::shell::wlr_layer::{Layer, LayerSurface, WlrLayerShellHandler, WlrLayerShellState};
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::socket::ListeningSocketSource;
@@ -42,6 +45,8 @@ pub struct SparkleState {
     pub xdg_shell_state: XdgShellState,
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
+    pub wlr_layer_shell_state: WlrLayerShellState,
+    pub foreign_toplevel_list_state: ForeignToplevelListState,
     pub seat_state: SeatState<SparkleState>,
     pub data_device_state: DataDeviceState,
     pub popups: smithay::desktop::PopupManager,
@@ -68,6 +73,9 @@ pub struct SparkleState {
     // Window ID mapping: maps window pointer to stable ID
     pub window_ids: HashMap<*const Window, String>,
     pub next_window_id: u64,
+    
+    // Foreign toplevel handles for tracking windows
+    pub toplevel_handles: HashMap<String, ForeignToplevelHandle>,
 }
 
 impl SparkleState {
@@ -83,6 +91,8 @@ impl SparkleState {
         let popups = smithay::desktop::PopupManager::default();
 
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
+        let wlr_layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        let foreign_toplevel_list_state = ForeignToplevelListState::new::<Self>(&dh);
 
         let data_device_state = DataDeviceState::new::<Self>(&dh);
 
@@ -115,6 +125,8 @@ impl SparkleState {
             xdg_shell_state,
             shm_state,
             output_manager_state,
+            wlr_layer_shell_state,
+            foreign_toplevel_list_state,
             seat_state,
             data_device_state,
             popups,
@@ -135,6 +147,7 @@ impl SparkleState {
             pressed_keys: HashMap::new(),
             window_ids: HashMap::new(),
             next_window_id: 1,
+            toplevel_handles: HashMap::new(),
         })
     }
 
@@ -162,7 +175,7 @@ impl SparkleState {
     }
 
     /// Get or assign a stable ID for a window
-    fn get_window_id(&mut self, window: &Window) -> String {
+    pub fn get_window_id(&mut self, window: &Window) -> String {
         let ptr = window as *const Window;
         if let Some(id) = self.window_ids.get(&ptr) {
             return id.clone();
@@ -192,7 +205,8 @@ impl SparkleState {
     }
 
     pub fn arrange_current_workspace(&mut self) {
-        let output_size = self.get_primary_output_size();
+        // Get the usable area from the layer map (accounting for exclusive zones)
+        let (output_size, usable_area) = self.get_primary_output_usable_area();
         let gap = self.config.gap;
         
         // Step 1: Collect window IDs from space (without holding workspace mutably)
@@ -231,7 +245,7 @@ impl SparkleState {
         
         // Step 5: Run layout engine - get workspace mutably, then layout_engine
         let workspace = &mut self.workspaces[self.current_workspace];
-        self.layout_engine.arrange(output_size, &mut window_refs, workspace, gap);
+        self.layout_engine.arrange(output_size, &mut window_refs, workspace, gap, usable_area);
     }
 
     fn get_primary_output_size(&self) -> (u32, u32) {
@@ -243,6 +257,31 @@ impl SparkleState {
                 (mode.size.w as u32, mode.size.h as u32)
             })
             .unwrap_or((1920, 1080))
+    }
+
+    /// Get the primary output size and the usable area (accounting for layer shell exclusive zones)
+    fn get_primary_output_usable_area(&self) -> ((u32, u32), Option<smithay::utils::Rectangle<i32, Logical>>) {
+        if let Some(output) = self.outputs.values().next() {
+            let mode = output.current_mode().unwrap();
+            let size = (mode.size.w as u32, mode.size.h as u32);
+            
+            // Get the layer map for this output to check exclusive zones
+            let layer_map = smithay::desktop::layer_map_for_output(output);
+            let usable_zone = layer_map.non_exclusive_zone();
+            
+            // If the usable zone is different from the full output, return it
+            let full_rect = smithay::utils::Rectangle::from_size(
+                Size::from((mode.size.w as i32, mode.size.h as i32))
+            );
+            
+            if usable_zone != full_rect {
+                (size, Some(usable_zone))
+            } else {
+                (size, None)
+            }
+        } else {
+            ((1920, 1080), None)
+        }
     }
 
     pub fn apply_layout_to_windows(&mut self) {
@@ -612,6 +651,62 @@ impl SparkleState {
                 .map(|(s, p)| (s, (p + location).to_f64()))
         })
     }
+    
+    /// Register a new toplevel window with the foreign toplevel list
+    pub fn register_toplevel(&mut self, window: &Window) -> String {
+        let window_id = self.get_window_id(window);
+        
+        // Get title and app_id from the window's surface data
+        let (title, app_id) = if let Some(toplevel) = window.toplevel() {
+            let wl_surface = toplevel.wl_surface().clone();
+            smithay::wayland::compositor::with_states(&wl_surface, |states| {
+                let data = states.data_map.get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>().unwrap();
+                let attrs = data.lock().unwrap();
+                (attrs.title.clone().unwrap_or_else(|| "Untitled".to_string()),
+                 attrs.app_id.clone().unwrap_or_else(|| "unknown".to_string()))
+            })
+        } else {
+            ("Untitled".to_string(), "unknown".to_string())
+        };
+        
+        // Create a new toplevel handle
+        let handle = self.foreign_toplevel_list_state.new_toplevel::<Self>(title, app_id);
+        
+        // Store the handle
+        self.toplevel_handles.insert(window_id.clone(), handle);
+        
+        window_id
+    }
+    
+    /// Update the title of a toplevel
+    pub fn update_toplevel_title(&mut self, window_id: &str, title: &str) {
+        if let Some(handle) = self.toplevel_handles.get(window_id) {
+            handle.send_title(title);
+            handle.send_done();
+        }
+    }
+    
+    /// Update the app_id of a toplevel
+    pub fn update_toplevel_app_id(&mut self, window_id: &str, app_id: &str) {
+        if let Some(handle) = self.toplevel_handles.get(window_id) {
+            handle.send_app_id(app_id);
+            handle.send_done();
+        }
+    }
+    
+    /// Mark a toplevel as closed
+    pub fn close_toplevel(&mut self, window_id: &str) {
+        if let Some(handle) = self.toplevel_handles.remove(window_id) {
+            handle.send_closed();
+        }
+    }
+    
+    /// Update the focused window in foreign toplevel list
+    pub fn set_focused_toplevel(&mut self, window_id: Option<&str>) {
+        // The ext-foreign-toplevel-list-v1 protocol doesn't have a direct focus event
+        // but we can track the active window internally
+        // For activation requests from clients, they would use the toplevel handle
+    }
 }
 
 /// Data associated with a wayland client that connects to Sparkle.
@@ -623,4 +718,46 @@ pub struct ClientState {
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+// Implement WlrLayerShellHandler for SparkleState
+impl WlrLayerShellHandler for SparkleState {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.wlr_layer_shell_state
+    }
+
+    fn new_layer_surface(
+        &mut self,
+        surface: LayerSurface,
+        wl_output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+        _layer: Layer,
+        namespace: String,
+    ) {
+        let output = wl_output
+            .as_ref()
+            .and_then(Output::from_resource)
+            .unwrap_or_else(|| self.space.outputs().next().unwrap().clone());
+        let mut map = smithay::desktop::layer_map_for_output(&output);
+        map.map_layer(&smithay::desktop::LayerSurface::new(surface, namespace)).unwrap();
+    }
+
+    fn layer_destroyed(&mut self, surface: LayerSurface) {
+        if let Some((mut map, layer)) = self.space.outputs().find_map(|o| {
+            let map = smithay::desktop::layer_map_for_output(o);
+            let layer = map
+                .layers()
+                .find(|&layer| layer.layer_surface() == &surface)
+                .cloned();
+            layer.map(|layer| (map, layer))
+        }) {
+            map.unmap_layer(&layer);
+        }
+    }
+}
+
+// Implement ForeignToplevelListHandler for SparkleState
+impl ForeignToplevelListHandler for SparkleState {
+    fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
+        &mut self.foreign_toplevel_list_state
+    }
 }

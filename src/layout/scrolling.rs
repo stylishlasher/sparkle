@@ -1,5 +1,6 @@
 use super::{KeyAction, LayoutEngine, LayoutMode, Rect, ScrollingColumn, ScrollingState, WindowGeometry, WorkspaceLayout};
 use std::time::Duration;
+use smithay::utils::{Logical, Rectangle};
 
 #[derive(Debug)]
 pub struct ScrollingLayout;
@@ -31,7 +32,7 @@ impl ScrollingLayout {
 }
 
 impl LayoutEngine for ScrollingLayout {
-    fn arrange(&mut self, output_size: (u32, u32), windows: &mut [(&str, &mut WindowGeometry)], workspace: &mut WorkspaceLayout, gap: u32) {
+    fn arrange(&mut self, output_size: (u32, u32), windows: &mut [(&str, &mut WindowGeometry)], workspace: &mut WorkspaceLayout, gap: u32, usable_area: Option<Rectangle<i32, Logical>>) {
         let window_ids: Vec<String> = windows.iter().map(|(id, _)| id.to_string()).collect();
         
         if window_ids.is_empty() {
@@ -46,18 +47,28 @@ impl LayoutEngine for ScrollingLayout {
             Self::ensure_window_in_column(state, id);
         }
         
+        // Use usable_area if available, otherwise use full output_size
+        let effective_size = if let Some(area) = usable_area {
+            (area.size.w as u32, area.size.h as u32)
+        } else {
+            output_size
+        };
+        
         // Calculate column width from focused window's column or use default
-        let (width, height) = output_size;
+        let (width, height) = effective_size;
         let gap_f = gap as f32;
         let col_width = width as f32 * state.column_width;
         
-        // Position columns
-        let mut x = gap_f / 2.0;
+        // Position columns - account for usable_area offset
+        let x_offset = usable_area.map(|a| a.loc.x as f32).unwrap_or(0.0);
+        let y_offset = usable_area.map(|a| a.loc.y as f32).unwrap_or(0.0);
+        
+        let mut x = x_offset + gap_f / 2.0;
         for column in &mut state.columns {
             column.x = x;
             
             // Position windows in this column vertically
-            let mut y = gap_f / 2.0;
+            let mut y = y_offset + gap_f / 2.0;
             for win_id in &column.windows {
                 if let Some((_, geom)) = windows.iter_mut().find(|(w_id, _)| *w_id == win_id) {
                     let target = Rect::new(
