@@ -1,4 +1,5 @@
 use crate::config::luau::{load_config, default_config_luau, execute_autostart};
+use crate::ipc::{send_command, get_socket_path, IpcRequest};
 use crate::state::SparkleState;
 use smithay::backend::winit::{self, WinitEvent};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
@@ -10,9 +11,11 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, Level};
 use tracing_subscriber::FmtSubscriber;
+use std::sync::Mutex;
 
 mod config;
 mod grabs;
@@ -23,6 +26,12 @@ mod protocols;
 mod state;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Check for CLI msg subcommand
+    let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 && args[1] == "msg" {
+        return handle_msg_command(&args[2..]);
+    }
+
     // Initialize logging
     let subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)
@@ -90,11 +99,24 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
     // Initialize winit backend first to get renderer
     let (mut backend, winit) = winit::init::<GlesRenderer>()?;
 
+    // Create shared state for IPC (using Mutex for thread safety)
+    let sparkle_state_shared = Arc::new(Mutex::new(None::<SparkleState>));
+
     // Create compositor state
     let mut state = SparkleState::new(config.clone(), &mut event_loop, display)?;
 
+    // Start IPC server integrated with calloop
+    let socket_path = crate::ipc::start_ipc_server(&mut event_loop, sparkle_state_shared.clone())?;
+    info!("IPC socket: {:?}", socket_path);
+
+    // Store state for IPC access
+    *sparkle_state_shared.lock().unwrap() = Some(state);
+
     // Execute autostart commands
     execute_autostart(&config);
+
+    // Get state back for main loop
+    let mut state = sparkle_state_shared.lock().unwrap().take().unwrap();
 
     // Set WAYLAND_DISPLAY to our socket name, so child processes connect to Sparkle
     unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
@@ -126,12 +148,11 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
     let mut damage_tracker = smithay::backend::renderer::damage::OutputDamageTracker::from_output(&output);
     state.damage_tracker = damage_tracker;
 
+    // Put state back
+    *sparkle_state_shared.lock().unwrap() = Some(state);
+
     // Spawn a test client
     spawn_client();
-
-    // Initial layout arrangement
-    state.arrange_current_workspace();
-    state.apply_layout_to_windows();
 
     // Track known window IDs to detect new windows
     let mut known_window_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -225,7 +246,7 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
     )?;
 
     info!("Entering main event loop");
-    event_loop.run(None, &mut state, move |_| {})?;
+    event_loop.run(None, &mut sparkle_state_shared.lock().unwrap().take().unwrap(), move |_| {})?;
 
     Ok(())
 }
@@ -243,4 +264,121 @@ fn spawn_client() {
             std::process::Command::new("weston-terminal").spawn().ok();
         }
     }
+}
+
+/// Handle `sparkle msg` CLI command
+fn handle_msg_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.is_empty() {
+        print_msg_help();
+        return Ok(());
+    }
+
+    let socket_path = get_socket_path();
+    if !socket_path.exists() {
+        eprintln!("Error: IPC socket not found at {:?}. Is Sparkle running?", socket_path);
+        std::process::exit(1);
+    }
+
+    let request = parse_msg_args(args)?;
+    let response = send_command(&socket_path, request)?;
+    
+    // Pretty print JSON response
+    let json = serde_json::to_string_pretty(&response)?;
+    println!("{}", json);
+    
+    Ok(())
+}
+
+fn parse_msg_args(args: &[String]) -> Result<IpcRequest, Box<dyn std::error::Error>> {
+    match args[0].as_str() {
+        "workspaces" => Ok(IpcRequest::GetWorkspaces),
+        "layout" => Ok(IpcRequest::GetActiveLayout),
+        "cycle-layout" => Ok(IpcRequest::CycleLayout),
+        "set-layout" => {
+            if args.len() < 2 {
+                Err("set-layout requires a mode argument (Tiling/Scrolling/Infinite)".into())
+            } else {
+                Ok(IpcRequest::SetLayout { mode: args[1].clone() })
+            }
+        }
+        "windows" => Ok(IpcRequest::GetWindows),
+        "focus-workspace" => {
+            if args.len() < 2 {
+                Err("focus-workspace requires an index".into())
+            } else {
+                Ok(IpcRequest::FocusWorkspace { index: args[1].parse()? })
+            }
+        }
+        "focus-window" => {
+            if args.len() < 2 {
+                Err("focus-window requires a window ID".into())
+            } else {
+                Ok(IpcRequest::FocusWindow { id: args[1].clone() })
+            }
+        }
+        "close-window" => {
+            if args.len() < 2 {
+                Err("close-window requires a window ID".into())
+            } else {
+                Ok(IpcRequest::CloseWindow { id: args[1].clone() })
+            }
+        }
+        "camera" => {
+            if args.len() < 2 {
+                Err("camera requires an action (pan/zoom-in/zoom-out/reset)".into())
+            } else {
+                let action = match args[1].as_str() {
+                    "pan" => {
+                        let dx = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                        let dy = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                        crate::ipc::CameraAction::Pan
+                    }
+                    "zoom-in" => crate::ipc::CameraAction::ZoomIn,
+                    "zoom-out" => crate::ipc::CameraAction::ZoomOut,
+                    "reset" => crate::ipc::CameraAction::Reset,
+                    _ => return Err("Unknown camera action".into()),
+                };
+                Ok(IpcRequest::CameraControl { action, delta_x: 0.0, delta_y: 0.0 })
+            }
+        }
+        "reload-config" => Ok(IpcRequest::ReloadConfig),
+        "subscribe" => Ok(IpcRequest::Subscribe { events: true }),
+        _ => {
+            // Try to parse as raw JSON
+            let json = args.join(" ");
+            serde_json::from_str(&json).map_err(|e| format!("Invalid command or JSON: {}", e).into())
+        }
+    }
+}
+
+fn print_msg_help() {
+    println!(r#"sparkle msg - IPC command client for Sparkle Wayland Compositor
+
+Usage: sparkle msg <command> [args...]
+
+Commands:
+  workspaces          List all workspaces
+  layout              Get current layout mode
+  cycle-layout        Cycle to next layout mode
+  set-layout <mode>   Set layout mode (Tiling/Scrolling/Infinite)
+  windows             List all windows
+  focus-workspace <i> Focus workspace by index
+  focus-window <id>   Focus window by ID
+  close-window <id>   Close window by ID
+  camera <action>     Control camera (pan/zoom-in/zoom-out/reset)
+  reload-config       Reload configuration
+  subscribe           Subscribe to event stream
+
+Examples:
+  sparkle msg workspaces
+  sparkle msg layout
+  sparkle msg cycle-layout
+  sparkle msg set-layout Scrolling
+  sparkle msg windows
+  sparkle msg focus-workspace 2
+  sparkle msg '{{"type": "GetWorkspaces"}}'
+
+Environment:
+  SPARKLE_SOCKET    IPC socket path (auto-detected if not set)
+"#);
 }

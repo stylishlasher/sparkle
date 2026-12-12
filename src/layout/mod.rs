@@ -186,7 +186,7 @@ impl WorkspaceLayout {
     }
 }
 
-pub trait LayoutEngine {
+pub trait LayoutEngine: Send + Sync {
     fn arrange(&mut self, output_size: (u32, u32), windows: &mut [(&str, &mut WindowGeometry)], workspace: &mut WorkspaceLayout, gap: u32, usable_area: Option<Rectangle<i32, Logical>>);
     fn mode(&self) -> LayoutMode;
     fn set_mode(&mut self, mode: LayoutMode);

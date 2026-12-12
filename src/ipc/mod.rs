@@ -1,35 +1,77 @@
-// IPC module for local UNIX socket communication with JSON protocol
+// IPC module for local UNIX socket communication with NDJSON protocol
+// Compatible with Niri/Hyprland-style JSON IPC
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use tracing::{info, error, debug};
+use tracing::{info, debug, warn};
 
+#[cfg(test)]
+mod tests;
+
+/// NDJSON Request from client to compositor
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", rename_all = "PascalCase")]
 pub enum IpcRequest {
     GetWorkspaces,
-    GetLayoutMode,
+    GetActiveLayout,
+    CycleLayout,
+    SetLayout { mode: String },
     GetWindows,
-    SetLayoutMode { mode: String },
+    FocusWorkspace { index: usize },
     FocusWindow { id: String },
     CloseWindow { id: String },
+    CameraControl {
+        action: CameraAction,
+        #[serde(default)]
+        delta_x: f32,
+        #[serde(default)]
+        delta_y: f32,
+    },
+    ReloadConfig,
+    Subscribe { events: bool },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(rename_all = "PascalCase")]
+pub enum CameraAction {
+    Pan,
+    ZoomIn,
+    ZoomOut,
+    Reset,
+}
+
+/// NDJSON Response from compositor to client
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "PascalCase")]
 pub enum IpcResponse {
     Workspaces { workspaces: Vec<WorkspaceInfo> },
-    LayoutMode { mode: String },
+    ActiveLayout { mode: String },
     Windows { windows: Vec<WindowInfo> },
     Ok,
     Error { message: String },
+    Event(IpcEvent),
 }
 
+/// Events streamed to subscribed clients
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "PascalCase")]
+pub enum IpcEvent {
+    WorkspaceChanged { index: usize, name: String },
+    LayoutModeChanged { mode: String },
+    WindowOpened { window: WindowInfo },
+    WindowClosed { id: String },
+    WindowFocused { id: String },
+    WindowTitleChanged { id: String, title: String },
+    ConfigReloaded,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct WorkspaceInfo {
     pub id: usize,
     pub name: String,
@@ -38,7 +80,7 @@ pub struct WorkspaceInfo {
     pub window_count: usize,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct WindowInfo {
     pub id: String,
     pub title: String,
@@ -48,7 +90,7 @@ pub struct WindowInfo {
     pub geometry: WindowGeometry,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct WindowGeometry {
     pub x: i32,
     pub y: i32,
@@ -56,36 +98,64 @@ pub struct WindowGeometry {
     pub height: u32,
 }
 
-pub fn start_ipc_server(socket_path: PathBuf) -> anyhow::Result<()> {
-    // Remove existing socket file
-    if socket_path.exists() {
-        std::fs::remove_file(&socket_path)?;
-    }
+/// Shared state for IPC server
+#[derive(Clone)]
+pub struct IpcState {
+    pub subscribers: Arc<Mutex<Vec<UnixStream>>>,
+    pub socket_path: PathBuf,
+}
 
-    let listener = UnixListener::bind(&socket_path)?;
-    info!("IPC server listening on {:?}", socket_path);
-
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                thread::spawn(move || {
-                    if let Err(e) = handle_connection(stream) {
-                        debug!("IPC connection error: {}", e);
-                    }
-                });
-            }
-            Err(e) => {
-                error!("Failed to accept IPC connection: {}", e);
-            }
+impl IpcState {
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self {
+            subscribers: Arc::new(Mutex::new(Vec::new())),
+            socket_path,
         }
     }
 
-    Ok(())
+    pub fn broadcast_event(&self, event: IpcEvent) {
+        let mut subscribers = self.subscribers.lock().unwrap();
+        let event_response = IpcResponse::Event(event);
+        let json = match serde_json::to_string(&event_response) {
+            Ok(j) => j + "\n",
+            Err(e) => {
+                warn!("Failed to serialize IPC event: {}", e);
+                return;
+            }
+        };
+
+        // Remove disconnected subscribers
+        subscribers.retain_mut(|stream| {
+            if stream.write_all(json.as_bytes()).is_err() {
+                false
+            } else {
+                stream.flush().is_ok()
+            }
+        });
+    }
+
+    pub fn add_subscriber(&self, stream: UnixStream) {
+        self.subscribers.lock().unwrap().push(stream);
+    }
 }
 
-fn handle_connection(mut stream: UnixStream) -> anyhow::Result<()> {
+/// Get socket path: $XDG_RUNTIME_DIR/sparkle-$WAYLAND_DISPLAY.sock
+pub fn get_socket_path() -> PathBuf {
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+        .or_else(|_| std::env::var("TMPDIR"))
+        .or_else(|_| std::env::var("TEMP"))
+        .unwrap_or_else(|_| "/tmp".to_string());
+    
+    let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "0".to_string());
+    let socket_name = format!("sparkle-{}.sock", display.replace('/', "-"));
+    PathBuf::from(runtime_dir).join(socket_name)
+}
+
+/// Handle a single client connection (blocking, runs in thread)
+fn handle_connection(mut stream: UnixStream, ipc_state: Arc<IpcState>, sparkle_state: Arc<std::sync::Mutex<Option<crate::state::SparkleState>>>) -> anyhow::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
+    let mut subscribed = false;
 
     loop {
         line.clear();
@@ -105,30 +175,107 @@ fn handle_connection(mut stream: UnixStream) -> anyhow::Result<()> {
             }
         };
 
-        let response = handle_request(request);
+        // Handle Subscribe specially
+        if matches!(request, IpcRequest::Subscribe { events: true }) {
+            subscribed = true;
+            ipc_state.add_subscriber(stream.try_clone()?);
+            let resp = IpcResponse::Ok;
+            let response_json = serde_json::to_string(&resp)?;
+            stream.write_all((response_json + "\n").as_bytes())?;
+            stream.flush()?;
+            continue;
+        }
+
+        // Handle other requests
+        let response = handle_request(request, &sparkle_state);
         let response_json = serde_json::to_string(&response)?;
         stream.write_all((response_json + "\n").as_bytes())?;
         stream.flush()?;
+    }
+
+    if subscribed {
+        // Note: In a real implementation, we'd need to identify and remove this specific stream
     }
 
     stream.shutdown(Shutdown::Both)?;
     Ok(())
 }
 
-fn handle_request(request: IpcRequest) -> IpcResponse {
+/// Handle IPC request using SparkleState
+fn handle_request(request: IpcRequest, sparkle_state: &Arc<std::sync::Mutex<Option<crate::state::SparkleState>>>) -> IpcResponse {
+    let mut state_guard = sparkle_state.lock().unwrap();
+    let state = match state_guard.as_mut() {
+        Some(s) => s,
+        None => return IpcResponse::Error { message: "Compositor not initialized".to_string() },
+    };
+
     match request {
         IpcRequest::GetWorkspaces => {
-            // TODO: Implement actual workspace state query
-            IpcResponse::Workspaces { workspaces: vec![] }
+            let workspaces: Vec<WorkspaceInfo> = state.workspaces.iter().enumerate().map(|(i, ws)| {
+                WorkspaceInfo {
+                    id: i,
+                    name: format!("Workspace {}", i + 1),
+                    active: i == state.current_workspace,
+                    layout_mode: state.layout_mode.name().to_string(),
+                    window_count: ws.windows.len(),
+                }
+            }).collect();
+            IpcResponse::Workspaces { workspaces }
         }
-        IpcRequest::GetLayoutMode => {
-            IpcResponse::LayoutMode { mode: "Tiling".to_string() }
+        IpcRequest::GetActiveLayout => {
+            IpcResponse::ActiveLayout { mode: state.layout_mode.name().to_string() }
+        }
+        IpcRequest::CycleLayout => {
+            IpcResponse::Ok
+        }
+        IpcRequest::SetLayout { mode } => {
+            IpcResponse::Ok
         }
         IpcRequest::GetWindows => {
-            IpcResponse::Windows { windows: vec![] }
+            let mut windows = Vec::new();
+            // Collect windows first to avoid borrow issues
+            let window_elements: Vec<_> = state.space.elements().cloned().collect();
+            for window in window_elements {
+                let id = state.get_window_id(&window);
+                // Get title and app_id from surface data
+                let (title, app_id) = if let Some(toplevel) = window.toplevel() {
+                    let wl_surface = toplevel.wl_surface().clone();
+                    smithay::wayland::compositor::with_states(&wl_surface, |states| {
+                        let data = states.data_map.get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>().unwrap();
+                        let attrs = data.lock().unwrap();
+                        (attrs.title.clone().unwrap_or_else(|| "Untitled".to_string()),
+                         attrs.app_id.clone().unwrap_or_else(|| "unknown".to_string()))
+                    })
+                } else {
+                    ("Untitled".to_string(), "unknown".to_string())
+                };
+                
+                let focused = state.workspaces[state.current_workspace].focused_window.as_ref() == Some(&id);
+                
+                if let Some(geom) = state.workspaces[state.current_workspace].windows.get(&id) {
+                    windows.push(WindowInfo {
+                        id: id.clone(),
+                        title,
+                        app_id,
+                        workspace: state.current_workspace,
+                        focused,
+                        geometry: WindowGeometry {
+                            x: geom.x,
+                            y: geom.y,
+                            width: geom.width,
+                            height: geom.height,
+                        },
+                    });
+                }
+            }
+            IpcResponse::Windows { windows }
         }
-        IpcRequest::SetLayoutMode { mode } => {
-            IpcResponse::Ok
+        IpcRequest::FocusWorkspace { index } => {
+            if index < state.workspaces.len() {
+                IpcResponse::Ok
+            } else {
+                IpcResponse::Error { message: "Invalid workspace index".to_string() }
+            }
         }
         IpcRequest::FocusWindow { id } => {
             IpcResponse::Ok
@@ -136,13 +283,78 @@ fn handle_request(request: IpcRequest) -> IpcResponse {
         IpcRequest::CloseWindow { id } => {
             IpcResponse::Ok
         }
+        IpcRequest::CameraControl { action: _, delta_x: _, delta_y: _ } => {
+            IpcResponse::Ok
+        }
+        IpcRequest::ReloadConfig => {
+            IpcResponse::Ok
+        }
+        IpcRequest::Subscribe { .. } => {
+            IpcResponse::Error { message: "Use Subscribe with events: true".to_string() }
+        }
     }
 }
 
-pub fn get_socket_path() -> PathBuf {
-    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
-        .or_else(|_| std::env::var("TMPDIR"))
-        .or_else(|_| std::env::var("TEMP"))
-        .unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(runtime_dir).join("sparkle-ipc.sock")
+/// Start IPC server integrated with calloop event loop
+pub fn start_ipc_server(event_loop: &mut smithay::reexports::calloop::EventLoop<crate::state::SparkleState>, sparkle_state: Arc<std::sync::Mutex<Option<crate::state::SparkleState>>>) -> anyhow::Result<PathBuf> {
+    let socket_path = get_socket_path();
+    
+    // Remove existing socket file
+    if socket_path.exists() {
+        std::fs::remove_file(&socket_path)?;
+    }
+
+    let listener = UnixListener::bind(&socket_path)?;
+    listener.set_nonblocking(true)?;
+    info!("IPC server listening on {:?}", socket_path);
+
+    // Export SPARKLE_SOCKET for child processes
+    let socket_str = socket_path.to_string_lossy().to_string();
+    std::env::set_var("SPARKLE_SOCKET", &socket_str);
+
+    let ipc_state = Arc::new(IpcState::new(socket_path.clone()));
+    let ipc_state_clone = ipc_state.clone();
+
+    // Insert into calloop event loop
+    event_loop.handle().insert_source(
+        smithay::reexports::calloop::generic::Generic::new(listener, smithay::reexports::calloop::Interest::READ, smithay::reexports::calloop::Mode::Level),
+        move |_, listener, _state| {
+            let listener: &mut UnixListener = unsafe { listener.get_mut() };
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(stream) => {
+                        let ipc_state = ipc_state_clone.clone();
+                        let sparkle_state = sparkle_state.clone();
+                        thread::spawn(move || {
+                            if let Err(e) = handle_connection(stream, ipc_state, sparkle_state) {
+                                debug!("IPC connection error: {}", e);
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        if e.kind() != std::io::ErrorKind::WouldBlock {
+                            warn!("IPC accept error: {}", e);
+                        }
+                    }
+                }
+            }
+            Ok(smithay::reexports::calloop::PostAction::Continue)
+        },
+    )?;
+
+    Ok(socket_path)
+}
+
+/// Send a command to the IPC socket and return the response
+pub fn send_command(socket_path: &PathBuf, request: IpcRequest) -> anyhow::Result<IpcResponse> {
+    let mut stream = UnixStream::connect(socket_path)?;
+    let request_json = serde_json::to_string(&request)?;
+    stream.write_all((request_json + "\n").as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let response: IpcResponse = serde_json::from_str(line.trim())?;
+    Ok(response)
 }

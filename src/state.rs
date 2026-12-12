@@ -70,8 +70,8 @@ pub struct SparkleState {
     // Key repeat handling
     pub pressed_keys: HashMap<u32, Instant>,
     
-    // Window ID mapping: maps window pointer to stable ID
-    pub window_ids: HashMap<*const Window, String>,
+    // Window ID mapping: maps window ID (u64) to stable ID
+    pub window_ids: HashMap<u64, String>,
     pub next_window_id: u64,
     
     // Foreign toplevel handles for tracking windows
@@ -176,20 +176,23 @@ impl SparkleState {
 
     /// Get or assign a stable ID for a window
     pub fn get_window_id(&mut self, window: &Window) -> String {
-        let ptr = window as *const Window;
-        if let Some(id) = self.window_ids.get(&ptr) {
-            return id.clone();
+        // Use window's user_data to store/retrieve unique ID
+        let user_data = window.user_data();
+        if let Some(id) = user_data.get::<u64>() {
+            return format!("win-{}", *id);
         }
-        let id = format!("win-{}", self.next_window_id);
+        let id = self.next_window_id;
         self.next_window_id += 1;
-        self.window_ids.insert(ptr, id.clone());
-        id
+        user_data.insert_if_missing(|| id);
+        format!("win-{}", id)
     }
 
     /// Remove window ID mapping when window is closed
     fn remove_window_id(&mut self, window: &Window) {
-        let ptr = window as *const Window;
-        self.window_ids.remove(&ptr);
+        let user_data = window.user_data();
+        if let Some(id) = user_data.get::<u64>() {
+            self.window_ids.remove(id);
+        }
     }
 
     pub fn switch_layout_mode(&mut self) {
