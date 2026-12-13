@@ -30,13 +30,13 @@ Sparkle is a modern Wayland compositor designed for users who want flexibility i
 │                    Sparkle Compositor                       │
 ├─────────────────────────────────────────────────────────────┤
 │  Layout Engine                                              │
-│  ├── Tiling (BSP/Dwindle)    ├── Scrolling (Columns)       │
-│  ├── Infinite (2D Canvas)    └── Smooth 180ms animations   │
+│  ├── Tiling (BSP/Dwindle)    ├── Scrolling (Columns)        │
+│  ├── Infinite (2D Canvas)    └── Smooth 180ms animations    │
 ├─────────────────────────────────────────────────────────────┤
 │  Protocols                                                  │
-│  ├── wlr-layer-shell-v1      │  foreign-toplevel-list-v1   │
-│  ├── xdg-output-manager-v1   │  zwp-linux-dmabuf-v1        │
-│  └── NDJSON IPC (Unix socket)                                   │
+│  ├── wlr-layer-shell-v1      │  foreign-toplevel-list-v1    │
+│  ├── xdg-output-manager-v1   │  zwp-linux-dmabuf-v1         │
+│  └── NDJSON IPC (Unix socket)                               │
 ├─────────────────────────────────────────────────────────────┤
 │  Backend                                                    │
 │  ├── UDEV/DRM/GBM (TTY)      └── Winit (nested)             │
