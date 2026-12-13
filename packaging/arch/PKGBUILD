@@ -1,0 +1,104 @@
+# Maintainer: nsolovenko2@gmail.com
+pkgname=sparkle
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Fast Wayland compositor with three layout modes (Tiling, Scrolling, Infinite)"
+arch=(x86_64)
+url="https://github.com/stylishlasher/sparkle"
+license=(MIT)
+depends=(
+  wayland
+  wayland-protocols
+  libxkbcommon
+  libinput
+  mesa
+  libgbm
+  libseat
+  libdisplay-info
+  xcursor
+)
+makedepends=(
+  rust
+  cargo
+  wayland-protocols
+  libxkbcommon
+  libinput
+  mesa
+  libgbm
+  libseat
+  libdisplay-info
+  xcursor
+)
+checkdepends=()
+optdepends=(
+  'serpantinumd: panel/bar integration'
+  'waybar: status bar'
+  'mako: notification daemon'
+  'polkit-gnome: polkit agent'
+  'nm-applet: network manager applet'
+  'blueman: bluetooth manager'
+)
+source=("$pkgname-$pkgver.tar.gz::https://github.com/stylishlasher/sparkle/archive/refs/tags/v$pkgver.tar.gz"
+        "sparkle.desktop")
+sha256sums=('SKIP' 'SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  # Prepare cargo for offline build
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --features udev,winit --locked
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  cargo test --features udev,winit --locked
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  
+  # Install binary
+  install -Dm755 target/release/sparkle "$pkgdir/usr/bin/sparkle"
+  
+  # Install Wayland session desktop file
+  install -Dm644 resources/sparkle.desktop "$pkgdir/usr/share/wayland-sessions/sparkle.desktop"
+  
+  # Install example config
+  install -Dm644 examples/config.luau "$pkgdir/usr/share/doc/sparkle/config.luau.example"
+  
+  # Install documentation
+  install -Dm644 README.md "$pkgdir/usr/share/doc/sparkle/README.md"
+  install -Dm644 docs/SERPANTINUM.md "$pkgdir/usr/share/doc/sparkle/SERPANTINUM.md"
+  
+  # Install signing key for verification
+  install -Dm644 sparkle_signing_key.pub "$pkgdir/usr/share/doc/sparkle/sparkle_signing_key.pub"
+  install -Dm644 allowed_signers "$pkgdir/usr/share/doc/sparkle/allowed_signers"
+}
+
+# Post-install message
+post_install() {
+  echo "Sparkle Wayland Compositor installed successfully!"
+  echo ""
+  echo "To use Sparkle from a TTY:"
+  echo "  sparkle"
+  echo ""
+  echo "To use from a display manager (SDDM, GDM, LightDM, greetd):"
+  echo "  Select 'Sparkle' from the session menu"
+  echo ""
+  echo "Configuration:"
+  echo "  Copy /usr/share/doc/sparkle/config.luau.example to ~/.config/sparkle/config.luau"
+  echo ""
+  echo "IPC socket: \$XDG_RUNTIME_DIR/sparkle-\$WAYLAND_DISPLAY.sock"
+  echo "CLI client: sparkle msg <command>"
+  echo ""
+  echo "Verify release signatures:"
+  echo "  sha256sum -c /usr/share/doc/sparkle/SHA256SUMS"
+  echo "  ssh-keygen -Y verify -f /usr/share/doc/sparkle/allowed_signers \\"
+  echo "      -I sparkle-wm-agent -n file -s SHA256SUMS.sig < SHA256SUMS"
+}

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Sparkle
+Comment=A fast Wayland compositor with three layout modes
+Exec=sparkle
+Type=Application
+DesktopNames=Sparkle
+Keywords=wayland;compositor;tiling;window-manager;
