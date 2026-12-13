@@ -530,6 +530,12 @@ impl SparkleState {
     }
 
     fn handle_keyboard_shortcut(&mut self, keycode: u32) {
+        // TTY shortcuts are only available in the udev backend.
+        #[cfg(feature = "udev")]
+        if self.handle_vt_shortcut(keycode) {
+            return;
+        }
+
         // Get current modifiers
         let modifiers = self
             .seat

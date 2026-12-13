@@ -26,5 +26,5 @@ xcursor = "0.3"
 
 [features]
 default = ["winit", "udev"]
-udev = ["smithay/backend_udev", "smithay/backend_drm", "smithay/backend_gbm", "smithay/backend_libinput", "smithay/backend_session_libseat", "smithay-drm-extras"]
+udev = ["smithay/backend_udev", "smithay/backend_drm", "smithay/backend_gbm", "smithay/backend_libinput", "smithay/backend_session_libseat", "smithay/backend_egl", "smithay/use_system_lib", "smithay-drm-extras"]
 winit = ["smithay/backend_winit"]

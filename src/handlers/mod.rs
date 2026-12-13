@@ -22,7 +22,12 @@ impl SeatHandler for SparkleState {
         &mut self.seat_state
     }
 
-    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        #[cfg(feature = "udev")]
+        if let Some(udev_data) = self.udev_data.as_ref() {
+            udev_data.lock().cursor_status = image;
+        }
+    }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let dh = &self.display_handle;
