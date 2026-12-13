@@ -2,13 +2,12 @@
 // Compatible with Niri/Hyprland-style JSON IPC
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::PoisonError;
 use tracing::{info, debug, warn};
 
 use crate::state::SparkleState;
@@ -112,7 +111,7 @@ impl IpcState {
     }
 
     pub fn broadcast_event(&self, event: IpcEvent) {
-        let mut subscribers = self.subscribers.lock().unwrap();
+        let mut subscribers = self.subscribers.lock().unwrap_or_else(PoisonError::into_inner);
         let event_response = IpcResponse::Event(event);
         let json = match serde_json::to_string(&event_response) {
             Ok(j) => j + "\n",
@@ -133,7 +132,10 @@ impl IpcState {
     }
 
     pub fn add_subscriber(&self, stream: UnixStream) {
-        self.subscribers.lock().unwrap().push(stream);
+        self.subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(stream);
     }
 }
 
@@ -158,11 +160,10 @@ pub fn get_socket_path() -> PathBuf {
 fn handle_connection(
     mut stream: UnixStream, 
     ipc_state: Arc<IpcState>,
-    sparkle_state: Arc<std::sync::Mutex<Option<SparkleState>>>
+    state: &mut SparkleState,
 ) -> anyhow::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
-    let mut subscribed = false;
 
     loop {
         line.clear();
@@ -184,7 +185,6 @@ fn handle_connection(
 
         // Handle Subscribe specially
         if matches!(request, IpcRequest::Subscribe { events: true }) {
-            subscribed = true;
             ipc_state.add_subscriber(stream.try_clone()?);
             let resp = IpcResponse::Ok;
             let response_json = serde_json::to_string(&resp)?;
@@ -192,19 +192,6 @@ fn handle_connection(
             stream.flush()?;
             continue;
         }
-
-        // Handle other requests with full implementation
-        let mut state_guard = sparkle_state.lock().unwrap();
-        let state = match state_guard.as_mut() {
-            Some(s) => s,
-            None => {
-                let resp = IpcResponse::Error { message: "Compositor not initialized".to_string() };
-                let response_json = serde_json::to_string(&resp)?;
-                stream.write_all((response_json + "\n").as_bytes())?;
-                stream.flush()?;
-                continue;
-            }
-        };
 
         let response = handle_request_full(request, state);
         let response_json = serde_json::to_string(&response)?;
@@ -261,10 +248,16 @@ fn handle_request(request: IpcRequest) -> IpcResponse {
                 let (title, app_id) = if let Some(toplevel) = window.toplevel() {
                     let wl_surface = toplevel.wl_surface().clone();
                     smithay::wayland::compositor::with_states(&wl_surface, |states| {
-                        let data = states.data_map.get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>().unwrap();
-                        let attrs = data.lock().unwrap();
-                        (attrs.title.clone().unwrap_or_else(|| "Untitled".to_string()),
-                         attrs.app_id.clone().unwrap_or_else(|| "unknown".to_string()))
+                        if let Some(data) = states.data_map.get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>() {
+                            if let Ok(attrs) = data.try_lock() {
+                                (attrs.title.clone().unwrap_or_else(|| "Untitled".to_string()),
+                                 attrs.app_id.clone().unwrap_or_else(|| "unknown".to_string()))
+                            } else {
+                                ("Untitled".to_string(), "unknown".to_string())
+                            }
+                        } else {
+                            ("Untitled".to_string(), "unknown".to_string())
+                        }
                     })
                 } else {
                     ("Untitled".to_string(), "unknown".to_string())
@@ -316,7 +309,9 @@ fn handle_request(request: IpcRequest) -> IpcResponse {
 }
 
 /// Start IPC server integrated with calloop event loop
-pub fn start_ipc_server(event_loop: &mut smithay::reexports::calloop::EventLoop<crate::state::SparkleState>, sparkle_state: Arc<std::sync::Mutex<Option<crate::state::SparkleState>>>) -> anyhow::Result<PathBuf> {
+pub fn start_ipc_server(
+    event_loop: &mut smithay::reexports::calloop::EventLoop<crate::state::SparkleState>,
+) -> anyhow::Result<PathBuf> {
     let socket_path = get_socket_path();
     
     // Remove existing socket file
@@ -334,20 +329,18 @@ pub fn start_ipc_server(event_loop: &mut smithay::reexports::calloop::EventLoop<
 
     let ipc_state = Arc::new(IpcState::new(socket_path.clone()));
     let ipc_state_clone = ipc_state.clone();
-    let sparkle_state_clone = Arc::new(std::sync::Mutex::new(None));
 
     // Insert into calloop event loop
     event_loop.handle().insert_source(
         smithay::reexports::calloop::generic::Generic::new(listener, smithay::reexports::calloop::Interest::READ, smithay::reexports::calloop::Mode::Level),
-        move |_, listener, _state| {
+        move |_, listener, state| {
             let listener: &mut UnixListener = unsafe { listener.get_mut() };
             for stream in listener.incoming() {
                 match stream {
                     Ok(stream) => {
                         let ipc_state = ipc_state_clone.clone();
-                        let sparkle_state = sparkle_state_clone.clone();
                         // Handle connection directly in event loop (blocks briefly but acceptable for simple IPC)
-                        if let Err(e) = handle_connection(stream, ipc_state, sparkle_state) {
+                        if let Err(e) = handle_connection(stream, ipc_state, state) {
                             debug!("IPC connection error: {}", e);
                         }
                     }

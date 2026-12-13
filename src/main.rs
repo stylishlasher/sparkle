@@ -4,19 +4,16 @@ use crate::state::SparkleState;
 use smithay::backend::winit::{self, WinitEvent};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::{EventLoop, timer::{Timer, TimeoutAction}};
-use smithay::utils::{Rectangle, Transform};
+use smithay::utils::{Physical, Rectangle, Size, Transform};
 use smithay::desktop::space::render_output;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::gles::GlesRenderer;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, Level};
 use tracing_subscriber::FmtSubscriber;
-use std::sync::Mutex;
-use std::mem;
 
 #[cfg(feature = "udev")]
 use crate::backends::udev::run_udev_backend;
@@ -154,6 +151,17 @@ fn get_config_dir() -> PathBuf {
     }
 }
 
+/// Smithay's winit backend can report a zero-sized window before the first
+/// `WinitEvent::Resized` event. Rendering with a zero-sized surface is not
+/// valid, so we fall back to a sane default for the initial output mode.
+fn window_size_with_fallback(size: Size<i32, Physical>) -> Size<i32, Physical> {
+    if size.w > 0 && size.h > 0 {
+        size
+    } else {
+        (1280, 720).into()
+    }
+}
+
 fn run_winit_backend(config: crate::config::luau::Config, event_loop: &'static mut EventLoop<SparkleState>) -> Result<(), Box<dyn std::error::Error>> {
     // Create wayland display
     let display: smithay::reexports::wayland_server::Display<SparkleState> = 
@@ -162,34 +170,25 @@ fn run_winit_backend(config: crate::config::luau::Config, event_loop: &'static m
     // Initialize winit backend first to get renderer
     let (mut backend, winit) = winit::init::<GlesRenderer>()?;
 
-    // Create shared state for IPC (using Mutex for thread safety)
-    let sparkle_state_shared = Arc::new(Mutex::new(None::<SparkleState>));
-
     // Create compositor state - this creates the Wayland listener and socket
-    let state = SparkleState::new(config.clone(), event_loop, display)?;
+    let mut state = SparkleState::new(config.clone(), event_loop, display)?;
 
     // Set WAYLAND_DISPLAY to our socket name, so child processes connect to Sparkle
     unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
 
-    // Start IPC server integrated with calloop (now uses correct socket name)
-    let socket_path = crate::ipc::start_ipc_server(event_loop, sparkle_state_shared.clone())?;
+    // Start IPC server integrated with calloop. The event loop data itself is
+    // SparkleState, so IPC handlers receive direct access without copying or
+    // taking the state out of an Option.
+    let socket_path = crate::ipc::start_ipc_server(event_loop)?;
     info!("IPC socket: {:?}", socket_path);
-
-    // Store state for IPC access
-    *sparkle_state_shared.lock().unwrap() = Some(state);
 
     // Execute autostart commands
     execute_autostart(&config);
 
-    // Get state for main loop
-    let mut state = sparkle_state_shared.lock().unwrap().take().unwrap();
-
-    // Set WAYLAND_DISPLAY to our socket name, so child processes connect to Sparkle
-    unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
-
-    // Create output
+    // Create output with a non-zero mode even if the window backend reports a
+    // zero-sized window before its first resize notification.
     let mode = Mode {
-        size: backend.window_size(),
+        size: window_size_with_fallback(backend.window_size()),
         refresh: 60_000,
     };
 
@@ -214,21 +213,19 @@ fn run_winit_backend(config: crate::config::luau::Config, event_loop: &'static m
     let mut damage_tracker = smithay::backend::renderer::damage::OutputDamageTracker::from_output(&output);
     state.damage_tracker = damage_tracker;
 
-    // Store state in shared mutex for IPC
-    *sparkle_state_shared.lock().unwrap() = Some(state);
-
     // Spawn a test client
     spawn_client();
 
     // Track known window IDs to detect new windows
     let mut known_window_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // Insert winit event source
-    let sparkle_state_shared_winit = sparkle_state_shared.clone();
-    event_loop.handle().insert_source(winit, move |event, _, _| {
-        let mut state = sparkle_state_shared_winit.lock().unwrap().take().unwrap();
+    // Insert winit event source. Calloop gives us direct access to the event
+    // loop data, which is SparkleState; keeping the state in the loop is also
+    // what Smithay's Smallvil/Anvil examples do.
+    event_loop.handle().insert_source(winit, move |event, _, state| {
         match event {
             WinitEvent::Resized { size, .. } => {
+                let size = window_size_with_fallback(size);
                 output.change_current_state(
                     Some(Mode {
                         size,
@@ -244,6 +241,14 @@ fn run_winit_backend(config: crate::config::luau::Config, event_loop: &'static m
             WinitEvent::Input(event) => state.process_input_event(event),
             WinitEvent::Redraw => {
                 let size = backend.window_size();
+                if size.w <= 0 || size.h <= 0 {
+                    // The window backend has no drawable surface yet.
+                    // Ask for another frame instead of rendering a zero-sized
+                    // output or panicking on an invalid framebuffer.
+                    backend.window().request_redraw();
+                    return;
+                }
+
                 let damage = Rectangle::from_size(size);
 
                 // Tick animation
@@ -259,9 +264,8 @@ fn run_winit_backend(config: crate::config::luau::Config, event_loop: &'static m
                     }
                 }
 
-                {
-                    let (renderer, mut framebuffer) = backend.bind().unwrap();
-                    render_output::<
+                let render_bound = if let Ok((renderer, mut framebuffer)) = backend.bind() {
+                    if let Err(err) = render_output::<
                         _,
                         WaylandSurfaceRenderElement<GlesRenderer>,
                         _,
@@ -276,10 +280,21 @@ fn run_winit_backend(config: crate::config::luau::Config, event_loop: &'static m
                         &[],
                         &mut state.damage_tracker,
                         [0.1, 0.1, 0.1, 1.0],
-                    )
-                    .unwrap();
+                    ) {
+                        error!("Failed to render output: {:?}", err);
+                    }
+
+                    true
+                } else {
+                    error!("Failed to bind winit renderer");
+                    false
+                };
+
+                if render_bound
+                    && let Err(err) = backend.submit(Some(&[damage]))
+                {
+                    error!("Failed to submit winit frame: {:?}", err);
                 }
-                backend.submit(Some(&[damage])).unwrap();
 
                 state.space.elements().for_each(|window| {
                     window.send_frame(
@@ -302,23 +317,18 @@ fn run_winit_backend(config: crate::config::luau::Config, event_loop: &'static m
             }
             _ => (),
         };
-        sparkle_state_shared_winit.lock().unwrap().replace(state);
     })?;
 
     // Add a timer for animation tick (60fps)
-    let sparkle_state_shared_timer = sparkle_state_shared.clone();
     event_loop.handle().insert_source(
         Timer::from_duration(Duration::from_millis(16)),
-        move |_, _, _| {
-            let mut state = sparkle_state_shared_timer.lock().unwrap().take().unwrap();
+        move |_, _, state| {
             state.tick_animation();
-            sparkle_state_shared_timer.lock().unwrap().replace(state);
             TimeoutAction::ToDuration(Duration::from_millis(16))
         },
     )?;
 
     info!("Entering main event loop");
-    let mut state = sparkle_state_shared.lock().unwrap().take().unwrap();
     event_loop.run(None, &mut state, move |_| {})?;
 
     Ok(())

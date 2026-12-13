@@ -17,9 +17,9 @@ use smithay::reexports::wayland_server::{
     Display, DisplayHandle,
     protocol::wl_surface::WlSurface,
 };
-use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
+use smithay::utils::{Logical, Point, Size, Transform};
 use smithay::desktop::layer_map_for_output;
-use smithay::wayland::compositor::{CompositorClientState, CompositorState, with_states};
+use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::foreign_toplevel_list::{ForeignToplevelListHandler, ForeignToplevelListState, ForeignToplevelHandle};
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
@@ -32,8 +32,8 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
-use smithay::utils::{Clock, Monotonic, Time};
-use std::sync::atomic::{AtomicBool, Ordering};
+use smithay::utils::{Clock, Monotonic};
+use std::sync::atomic::AtomicBool;
 
 const ANIMATION_DURATION: Duration = Duration::from_millis(180);
 
@@ -276,40 +276,41 @@ impl SparkleState {
         self.layout_engine.arrange(output_size, &mut window_refs, workspace, gap, usable_area);
     }
 
+    /// Get the size of the first mapped output, falling back to a default
+    /// before the backend reports its first output mode.
     fn get_primary_output_size(&self) -> (u32, u32) {
         self.outputs
             .values()
             .next()
-            .map(|o| {
-                let mode = o.current_mode().unwrap();
-                (mode.size.w as u32, mode.size.h as u32)
-            })
-            .unwrap_or((1920, 1080))
+            .and_then(|o| o.current_mode())
+            .map(|mode| (mode.size.w as u32, mode.size.h as u32))
+            .unwrap_or((1280, 720))
     }
 
     /// Get the primary output size and the usable area (accounting for layer shell exclusive zones)
     fn get_primary_output_usable_area(&self) -> ((u32, u32), Option<smithay::utils::Rectangle<i32, Logical>>) {
         if let Some(output) = self.outputs.values().next() {
-            let mode = output.current_mode().unwrap();
-            let size = (mode.size.w as u32, mode.size.h as u32);
-            
-            // Get the layer map for this output to check exclusive zones
-            let layer_map = smithay::desktop::layer_map_for_output(output);
-            let usable_zone = layer_map.non_exclusive_zone();
-            
-            // If the usable zone is different from the full output, return it
-            let full_rect = smithay::utils::Rectangle::from_size(
-                Size::from((mode.size.w as i32, mode.size.h as i32))
-            );
-            
-            if usable_zone != full_rect {
-                (size, Some(usable_zone))
-            } else {
-                (size, None)
+            if let Some(mode) = output.current_mode() {
+                let size = (mode.size.w as u32, mode.size.h as u32);
+                
+                // Get the layer map for this output to check exclusive zones
+                let layer_map = layer_map_for_output(output);
+                let usable_zone = layer_map.non_exclusive_zone();
+                
+                // If the usable zone is different from the full output, return it
+                let full_rect = smithay::utils::Rectangle::from_size(
+                    Size::from((mode.size.w as i32, mode.size.h as i32))
+                );
+                
+                if usable_zone != full_rect {
+                    return (size, Some(usable_zone));
+                } else {
+                    return (size, None);
+                }
             }
-        } else {
-            ((1920, 1080), None)
         }
+
+        ((1280, 720), None)
     }
 
     pub fn apply_layout_to_windows(&mut self) {
@@ -380,9 +381,9 @@ impl SparkleState {
         match event {
             InputEvent::Keyboard { event, .. } => {
                 let keycode = KeyboardKeyEvent::key_code(&event);
-                let state = KeyboardKeyEvent::state(&event);
+                let key_state = KeyboardKeyEvent::state(&event);
                 
-                if state == smithay::backend::input::KeyState::Pressed {
+                if key_state == smithay::backend::input::KeyState::Pressed {
                     self.pressed_keys.insert(keycode.into(), Instant::now());
                     self.handle_keyboard_shortcut(keycode.into());
                 } else {
@@ -392,44 +393,49 @@ impl SparkleState {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time(&event);
 
-                self.seat.get_keyboard().unwrap().input::<(), _>(
-                    self,
-                    keycode.into(),
-                    state,
-                    serial,
-                    time,
-                    |_, _, _| smithay::input::keyboard::FilterResult::Forward,
-                );
+                if let Some(keyboard) = self.seat.get_keyboard() {
+                    keyboard.input::<(), _>(
+                        self,
+                        keycode.into(),
+                        key_state,
+                        serial,
+                        time,
+                        |_, _, _| smithay::input::keyboard::FilterResult::Forward,
+                    );
+                }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
                 let output = self.space.outputs().next().cloned();
 
-                if let Some(output) = output {
-                    let output_geo = self.space.output_geometry(&output).unwrap();
-
+                if let Some(output) = output
+                    && let Some(output_geo) = self.space.output_geometry(&output)
+                {
                     let pos = AbsolutePositionEvent::position_transformed(&event, output_geo.size) + output_geo.loc.to_f64();
 
                     let serial = SERIAL_COUNTER.next_serial();
 
-                    let pointer = self.seat.get_pointer().unwrap();
+                    if let Some(pointer) = self.seat.get_pointer() {
+                        let under = self.surface_under(pos);
 
-                    let under = self.surface_under(pos);
-
-                    pointer.motion(
-                        self,
-                        under,
-                        &MotionEvent {
-                            location: pos,
-                            serial,
-                            time: event.time(),
-                        },
-                    );
-                    pointer.frame(self);
+                        pointer.motion(
+                            self,
+                            under,
+                            &MotionEvent {
+                                location: pos,
+                                serial,
+                                time: event.time(),
+                            },
+                        );
+                        pointer.frame(self);
+                    }
                 }
             }
             InputEvent::PointerButton { event, .. } => {
-                let pointer = self.seat.get_pointer().unwrap();
-                let keyboard = self.seat.get_keyboard().unwrap();
+                let pointer = match self.seat.get_pointer() {
+                    Some(pointer) => pointer,
+                    None => return,
+                };
+                let keyboard = self.seat.get_keyboard();
 
                 let serial = SERIAL_COUNTER.next_serial();
 
@@ -444,20 +450,27 @@ impl SparkleState {
                         .map(|(w, l)| (w.clone(), l))
                     {
                         self.space.raise_element(&window, true);
-                        keyboard.set_focus(
-                            self,
-                            Some(window.toplevel().unwrap().wl_surface().clone()),
-                            serial,
-                        );
+                        if let Some(toplevel) = window.toplevel() {
+                            let surface = toplevel.wl_surface().clone();
+                            if let Some(keyboard) = keyboard.as_ref() {
+                                keyboard.set_focus(self, Some(surface), serial);
+                            }
+                        }
                         self.space.elements().for_each(|window| {
-                            window.toplevel().unwrap().send_pending_configure();
+                            if let Some(toplevel) = window.toplevel() {
+                                toplevel.send_pending_configure();
+                            }
                         });
                     } else {
                         self.space.elements().for_each(|window| {
                             window.set_activated(false);
-                            window.toplevel().unwrap().send_pending_configure();
+                            if let Some(toplevel) = window.toplevel() {
+                                toplevel.send_pending_configure();
+                            }
                         });
-                        keyboard.set_focus(self, Option::<WlSurface>::None, serial);
+                        if let Some(keyboard) = keyboard.as_ref() {
+                            keyboard.set_focus(self, Option::<WlSurface>::None, serial);
+                        }
                     }
                 };
 
@@ -507,9 +520,10 @@ impl SparkleState {
                     }
                 }
 
-                let pointer = self.seat.get_pointer().unwrap();
-                pointer.axis(self, frame);
-                pointer.frame(self);
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.axis(self, frame);
+                    pointer.frame(self);
+                }
             }
             _ => {}
         }
@@ -517,7 +531,11 @@ impl SparkleState {
 
     fn handle_keyboard_shortcut(&mut self, keycode: u32) {
         // Get current modifiers
-        let modifiers = self.seat.get_keyboard().unwrap().modifier_state();
+        let modifiers = self
+            .seat
+            .get_keyboard()
+            .map(|keyboard| keyboard.modifier_state())
+            .unwrap_or_default();
         
         let is_super = modifiers.logo;
         let is_shift = modifiers.shift;
@@ -620,25 +638,17 @@ impl SparkleState {
     fn close_focused_window(&mut self) {
         let focused_id = self.workspaces[self.current_workspace].focused_window.clone();
         if let Some(id) = focused_id {
-            // Find the window pointer - collect windows first to avoid borrow issues
+            // Find the window first; avoid holding a borrow across the close call.
             let windows: Vec<Window> = self.space.elements().cloned().collect();
-            let mut window_ptr: Option<*const Window> = None;
-            for window in &windows {
-                if self.get_window_id(window) == id {
-                    window_ptr = Some(window as *const Window);
-                    break;
+            let target = windows
+                .into_iter()
+                .find(|window| self.get_window_id(window) == id);
+
+            if let Some(window) = target {
+                if let Some(toplevel) = window.toplevel() {
+                    toplevel.send_close();
                 }
-            }
-            
-            if let Some(ptr) = window_ptr {
-                // Find and close the window
-                for window in &windows {
-                    if window as *const Window == ptr {
-                        window.toplevel().unwrap().send_close();
-                        self.remove_window_id(window);
-                        break;
-                    }
-                }
+                self.remove_window_id(&window);
             }
         }
     }
@@ -688,10 +698,19 @@ impl SparkleState {
         let (title, app_id) = if let Some(toplevel) = window.toplevel() {
             let wl_surface = toplevel.wl_surface().clone();
             smithay::wayland::compositor::with_states(&wl_surface, |states| {
-                let data = states.data_map.get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>().unwrap();
-                let attrs = data.lock().unwrap();
-                (attrs.title.clone().unwrap_or_else(|| "Untitled".to_string()),
-                 attrs.app_id.clone().unwrap_or_else(|| "unknown".to_string()))
+                if let Some(data) = states
+                    .data_map
+                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                {
+                    if let Ok(attrs) = data.try_lock() {
+                        (attrs.title.clone().unwrap_or_else(|| "Untitled".to_string()),
+                         attrs.app_id.clone().unwrap_or_else(|| "unknown".to_string()))
+                    } else {
+                        ("Untitled".to_string(), "unknown".to_string())
+                    }
+                } else {
+                    ("Untitled".to_string(), "unknown".to_string())
+                }
             })
         } else {
             ("Untitled".to_string(), "unknown".to_string())
@@ -761,12 +780,22 @@ impl WlrLayerShellHandler for SparkleState {
         _layer: Layer,
         namespace: String,
     ) {
-        let output = wl_output
+        let output = match wl_output
             .as_ref()
             .and_then(Output::from_resource)
-            .unwrap_or_else(|| self.space.outputs().next().unwrap().clone());
+            .or_else(|| self.space.outputs().next().cloned())
+        {
+            Some(output) => output,
+            None => {
+                warn!("Layer surface requested before any output was available");
+                return;
+            }
+        };
+
         let mut map = smithay::desktop::layer_map_for_output(&output);
-        map.map_layer(&smithay::desktop::LayerSurface::new(surface, namespace)).unwrap();
+        if let Err(err) = map.map_layer(&smithay::desktop::LayerSurface::new(surface, namespace)) {
+            warn!("Failed to map layer surface: {:?}", err);
+        }
     }
 
     fn layer_destroyed(&mut self, surface: LayerSurface) {
