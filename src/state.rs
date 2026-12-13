@@ -11,7 +11,7 @@ use smithay::backend::input::{
 use smithay::desktop::{space::Space, Window, WindowSurfaceType};
 use smithay::input::{Seat, SeatState};
 use smithay::output::{Output};
-use smithay::reexports::calloop::{EventLoop, Interest, LoopSignal, Mode as CalloopMode, PostAction, generic::Generic};
+use calloop::{EventLoop, Interest, LoopHandle, LoopSignal, Mode as CalloopMode, PostAction, generic::Generic};
 use smithay::reexports::wayland_server::{
     backend::{ClientData, ClientId, DisconnectReason},
     Display, DisplayHandle,
@@ -28,7 +28,8 @@ use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::socket::ListeningSocketSource;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use smithay::utils::{Clock, Monotonic, Time};
@@ -41,6 +42,10 @@ pub struct SparkleState {
     pub socket_name: String,
     pub display_handle: DisplayHandle,
     pub loop_signal: LoopSignal,
+    pub loop_handle: LoopHandle<'static, SparkleState>,
+    // Safety: The event loop lives for the entire program duration, so we can safely
+    // transmute the lifetime to 'static. This is a common pattern in Smithay-based compositors.
+    // The event loop is created in main and lives for the entire program duration.
 
     // Smithay State
     pub compositor_state: CompositorState,
@@ -93,6 +98,7 @@ impl SparkleState {
         let start_time = Instant::now();
         let dh = display.handle();
         let loop_signal = event_loop.get_signal();
+        let loop_handle = unsafe { std::mem::transmute::<LoopHandle<'_, SparkleState>, LoopHandle<'static, SparkleState>>(event_loop.handle()) };
 
         // Initialize protocols
         let compositor_state = CompositorState::new::<Self>(&dh);
@@ -130,6 +136,7 @@ impl SparkleState {
             socket_name,
             display_handle: dh,
             loop_signal,
+            loop_handle,
 
             compositor_state,
             xdg_shell_state,

@@ -16,6 +16,7 @@ use std::time::Duration;
 use tracing::{error, info, Level};
 use tracing_subscriber::FmtSubscriber;
 use std::sync::Mutex;
+use std::mem;
 
 #[cfg(feature = "udev")]
 use crate::backends::udev::run_udev_backend;
@@ -55,6 +56,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Config loaded: layout_mode={:?}", config.layout_mode);
 
+    // Create event loop and leak it to get 'static lifetime
+    let mut event_loop: EventLoop<SparkleState> = EventLoop::try_new()?;
+    let event_loop = Box::leak(Box::new(event_loop));
+
+    info!("Config loaded: layout_mode={:?}", config.layout_mode);
+
     // Determine backend from command line argument or auto-detect
     let args: Vec<String> = env::args().collect();
     let backend = args.get(1).map(|s| s.as_str());
@@ -62,12 +69,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match backend {
         Some("--winit") => {
             info!("Using winit backend (nested mode)");
-            run_winit_backend(config)?;
+            run_winit_backend(config, event_loop)?;
         }
         #[cfg(feature = "udev")]
         Some("--tty") | Some("--udev") => {
             info!("Using udev/drm backend (TTY mode)");
-            run_udev_backend(config)?;
+            run_udev_backend(config, event_loop)?;
         }
         #[cfg(not(feature = "udev"))]
         Some("--tty") | Some("--udev") => {
@@ -84,10 +91,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 if is_tty {
                     info!("Auto-detected TTY, using udev/drm backend");
-                    run_udev_backend(config)?;
+                    run_udev_backend(config, event_loop)?;
                 } else {
                     info!("Auto-detected existing display, using winit backend");
-                    run_winit_backend(config)?;
+                    run_winit_backend(config, event_loop)?;
                 }
             }
             #[cfg(not(feature = "udev"))]
@@ -97,7 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err("udev backend not available")?;
                 } else {
                     info!("Auto-detected existing display, using winit backend");
-                    run_winit_backend(config)?;
+                    run_winit_backend(config, event_loop)?;
                 }
             }
         }
@@ -147,10 +154,7 @@ fn get_config_dir() -> PathBuf {
     }
 }
 
-fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn std::error::Error>> {
-    // Create calloop event loop
-    let mut event_loop: EventLoop<SparkleState> = EventLoop::try_new()?;
-
+fn run_winit_backend(config: crate::config::luau::Config, event_loop: &'static mut EventLoop<SparkleState>) -> Result<(), Box<dyn std::error::Error>> {
     // Create wayland display
     let display: smithay::reexports::wayland_server::Display<SparkleState> = 
         smithay::reexports::wayland_server::Display::new()?;
@@ -162,10 +166,10 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
     let sparkle_state_shared = Arc::new(Mutex::new(None::<SparkleState>));
 
     // Create compositor state
-    let mut state = SparkleState::new(config.clone(), &mut event_loop, display)?;
+    let state = SparkleState::new(config.clone(), event_loop, display)?;
 
     // Start IPC server integrated with calloop
-    let socket_path = crate::ipc::start_ipc_server(&mut event_loop, sparkle_state_shared.clone())?;
+    let socket_path = crate::ipc::start_ipc_server(event_loop, sparkle_state_shared.clone())?;
     info!("IPC socket: {:?}", socket_path);
 
     // Store state for IPC access
@@ -174,7 +178,7 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
     // Execute autostart commands
     execute_autostart(&config);
 
-    // Get state back for main loop
+    // Get state for main loop
     let mut state = sparkle_state_shared.lock().unwrap().take().unwrap();
 
     // Set WAYLAND_DISPLAY to our socket name, so child processes connect to Sparkle
@@ -207,7 +211,7 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
     let mut damage_tracker = smithay::backend::renderer::damage::OutputDamageTracker::from_output(&output);
     state.damage_tracker = damage_tracker;
 
-    // Put state back
+    // Store state in shared mutex for IPC
     *sparkle_state_shared.lock().unwrap() = Some(state);
 
     // Spawn a test client
@@ -217,7 +221,9 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
     let mut known_window_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // Insert winit event source
-    event_loop.handle().insert_source(winit, move |event, _, state| {
+    let sparkle_state_shared_winit = sparkle_state_shared.clone();
+    event_loop.handle().insert_source(winit, move |event, _, _| {
+        let mut state = sparkle_state_shared_winit.lock().unwrap().take().unwrap();
         match event {
             WinitEvent::Resized { size, .. } => {
                 output.change_current_state(
@@ -293,19 +299,24 @@ fn run_winit_backend(config: crate::config::luau::Config) -> Result<(), Box<dyn 
             }
             _ => (),
         };
+        sparkle_state_shared_winit.lock().unwrap().replace(state);
     })?;
 
     // Add a timer for animation tick (60fps)
+    let sparkle_state_shared_timer = sparkle_state_shared.clone();
     event_loop.handle().insert_source(
         Timer::from_duration(Duration::from_millis(16)),
-        move |_, _, state| {
+        move |_, _, _| {
+            let mut state = sparkle_state_shared_timer.lock().unwrap().take().unwrap();
             state.tick_animation();
+            sparkle_state_shared_timer.lock().unwrap().replace(state);
             TimeoutAction::ToDuration(Duration::from_millis(16))
         },
     )?;
 
     info!("Entering main event loop");
-    event_loop.run(None, &mut sparkle_state_shared.lock().unwrap().take().unwrap(), move |_| {})?;
+    let mut state = sparkle_state_shared.lock().unwrap().take().unwrap();
+    event_loop.run(None, &mut state, move |_| {})?;
 
     Ok(())
 }

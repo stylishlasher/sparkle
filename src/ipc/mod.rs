@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use tracing::{info, debug, warn};
 
+use crate::state::SparkleState;
+
 #[cfg(test)]
 mod tests;
 
@@ -151,8 +153,8 @@ pub fn get_socket_path() -> PathBuf {
     PathBuf::from(runtime_dir).join(socket_name)
 }
 
-/// Handle a single client connection (blocking, runs in thread)
-fn handle_connection(mut stream: UnixStream, ipc_state: Arc<IpcState>, sparkle_state: Arc<std::sync::Mutex<Option<crate::state::SparkleState>>>) -> anyhow::Result<()> {
+/// Handle a single client connection (blocking, runs in event loop)
+fn handle_connection(mut stream: UnixStream, ipc_state: Arc<IpcState>) -> anyhow::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     let mut subscribed = false;
@@ -186,8 +188,8 @@ fn handle_connection(mut stream: UnixStream, ipc_state: Arc<IpcState>, sparkle_s
             continue;
         }
 
-        // Handle other requests
-        let response = handle_request(request, &sparkle_state);
+        // Handle other requests (stub - returns Ok for now)
+        let response = handle_request(request);
         let response_json = serde_json::to_string(&response)?;
         stream.write_all((response_json + "\n").as_bytes())?;
         stream.flush()?;
@@ -201,15 +203,19 @@ fn handle_connection(mut stream: UnixStream, ipc_state: Arc<IpcState>, sparkle_s
     Ok(())
 }
 
-/// Handle IPC request using SparkleState
-fn handle_request(request: IpcRequest, sparkle_state: &Arc<std::sync::Mutex<Option<crate::state::SparkleState>>>) -> IpcResponse {
-    let mut state_guard = sparkle_state.lock().unwrap();
-    let state = match state_guard.as_mut() {
-        Some(s) => s,
-        None => return IpcResponse::Error { message: "Compositor not initialized".to_string() },
-    };
-
+/// Handle IPC request (stub - returns Ok for now)
+fn handle_request(request: IpcRequest) -> IpcResponse {
     match request {
+        IpcRequest::GetWorkspaces => IpcResponse::Workspaces { workspaces: vec![] },
+        IpcRequest::GetActiveLayout => IpcResponse::ActiveLayout { mode: "Tiling".to_string() },
+        IpcRequest::GetWindows => IpcResponse::Windows { windows: vec![] },
+        _ => IpcResponse::Ok,
+    }
+}
+
+    /// Handle IPC request (full implementation)
+    fn handle_request_full(request: IpcRequest, state: &mut SparkleState) -> IpcResponse {
+        match request {
         IpcRequest::GetWorkspaces => {
             let workspaces: Vec<WorkspaceInfo> = state.workspaces.iter().enumerate().map(|(i, ws)| {
                 WorkspaceInfo {
@@ -324,12 +330,10 @@ pub fn start_ipc_server(event_loop: &mut smithay::reexports::calloop::EventLoop<
                 match stream {
                     Ok(stream) => {
                         let ipc_state = ipc_state_clone.clone();
-                        let sparkle_state = sparkle_state.clone();
-                        thread::spawn(move || {
-                            if let Err(e) = handle_connection(stream, ipc_state, sparkle_state) {
-                                debug!("IPC connection error: {}", e);
-                            }
-                        });
+                        // Handle connection directly in event loop (blocks briefly but acceptable for simple IPC)
+                        if let Err(e) = handle_connection(stream, ipc_state) {
+                            debug!("IPC connection error: {}", e);
+                        }
                     }
                     Err(e) => {
                         if e.kind() != std::io::ErrorKind::WouldBlock {

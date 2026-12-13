@@ -7,7 +7,7 @@ edition = "2024"
 smithay = { git = "https://github.com/Smithay/smithay", features = ["backend_winit", "backend_udev", "backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "renderer_gl", "wayland_frontend", "desktop"] }
 smithay-drm-extras = { git = "https://github.com/Smithay/smithay", package = "smithay-drm-extras", default-features = false, optional = true }
 mlua = { version = "0.9", features = ["luau", "serialize", "vendored"] }
-calloop = { version = "0.11", features = ["executor"] }
+calloop = { version = "0.14", features = ["executor"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -25,6 +25,6 @@ parking_lot = "0.12"
 xcursor = "0.3"
 
 [features]
-default = ["winit"]
+default = ["winit", "udev"]
 udev = ["smithay/backend_udev", "smithay/backend_drm", "smithay/backend_gbm", "smithay/backend_libinput", "smithay/backend_session_libseat", "smithay-drm-extras"]
 winit = ["smithay/backend_winit"]
