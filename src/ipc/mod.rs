@@ -310,7 +310,7 @@ pub fn start_ipc_server(event_loop: &mut smithay::reexports::calloop::EventLoop<
 
     // Export SPARKLE_SOCKET for child processes
     let socket_str = socket_path.to_string_lossy().to_string();
-    std::env::set_var("SPARKLE_SOCKET", &socket_str);
+    unsafe { std::env::set_var("SPARKLE_SOCKET", &socket_str) };
 
     let ipc_state = Arc::new(IpcState::new(socket_path.clone()));
     let ipc_state_clone = ipc_state.clone();

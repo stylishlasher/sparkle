@@ -28,9 +28,11 @@ use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::socket::ListeningSocketSource;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
+use smithay::utils::{Clock, Monotonic, Time};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const ANIMATION_DURATION: Duration = Duration::from_millis(180);
 
@@ -76,6 +78,14 @@ pub struct SparkleState {
     
     // Foreign toplevel handles for tracking windows
     pub toplevel_handles: HashMap<String, ForeignToplevelHandle>,
+
+    // Udev backend data (for TTY mode)
+    #[cfg(feature = "udev")]
+    pub udev_data: Option<Arc<Mutex<crate::backends::udev::UdevBackendData>>>,
+    #[cfg(not(feature = "udev"))]
+    pub udev_data: Option<()>,
+    pub running: Arc<AtomicBool>,
+    pub clock: Clock<Monotonic>,
 }
 
 impl SparkleState {
@@ -148,10 +158,18 @@ impl SparkleState {
             window_ids: HashMap::new(),
             next_window_id: 1,
             toplevel_handles: HashMap::new(),
+            udev_data: None,
+            running: Arc::new(AtomicBool::new(true)),
+            clock: Clock::new(),
         })
     }
 
-    fn init_wayland_listener(display: Display<SparkleState>, event_loop: &mut EventLoop<Self>) -> anyhow::Result<String> {
+    /// Get the seat name for the backend
+    pub fn seat_name(&self) -> String {
+        "seat0".to_string()
+    }
+
+    pub fn init_wayland_listener(display: Display<SparkleState>, event_loop: &mut EventLoop<Self>) -> anyhow::Result<String> {
         let listening_socket = ListeningSocketSource::new_auto()?;
         let socket_name = listening_socket.socket_name().to_string_lossy().to_string();
 

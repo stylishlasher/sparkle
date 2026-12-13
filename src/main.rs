@@ -17,7 +17,13 @@ use tracing::{error, info, Level};
 use tracing_subscriber::FmtSubscriber;
 use std::sync::Mutex;
 
+#[cfg(feature = "udev")]
+use crate::backends::udev::run_udev_backend;
+
+#[cfg(feature = "udev")]
+mod backends;
 mod config;
+mod cursor;
 mod grabs;
 mod handlers;
 mod ipc;
@@ -49,18 +55,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Config loaded: layout_mode={:?}", config.layout_mode);
 
-    // Determine backend: winit if running in a Wayland/X11 session, otherwise udev/drm
-    let use_winit = env::var("WAYLAND_DISPLAY").is_ok() || env::var("DISPLAY").is_ok();
+    // Determine backend from command line argument or auto-detect
+    let args: Vec<String> = env::args().collect();
+    let backend = args.get(1).map(|s| s.as_str());
 
-    if use_winit {
-        info!("Using winit backend (nested mode)");
-        run_winit_backend(config)?;
-    } else {
-        info!("Using udev/drm backend (TTY mode) - not yet implemented");
-        Err("TTY mode not yet implemented")?;
+    match backend {
+        Some("--winit") => {
+            info!("Using winit backend (nested mode)");
+            run_winit_backend(config)?;
+        }
+        #[cfg(feature = "udev")]
+        Some("--tty") | Some("--udev") => {
+            info!("Using udev/drm backend (TTY mode)");
+            run_udev_backend(config)?;
+        }
+        #[cfg(not(feature = "udev"))]
+        Some("--tty") | Some("--udev") => {
+            error!("udev backend not compiled. Enable with --features udev");
+            Err("udev backend not available")?;
+        }
+        None => {
+            // Auto-detect: if we're in a TTY without existing display, use udev
+            let is_tty = env::var("WAYLAND_DISPLAY").is_err() 
+                && env::var("DISPLAY").is_err() 
+                && env::var("XDG_VTNR").is_ok();
+            
+            #[cfg(feature = "udev")]
+            {
+                if is_tty {
+                    info!("Auto-detected TTY, using udev/drm backend");
+                    run_udev_backend(config)?;
+                } else {
+                    info!("Auto-detected existing display, using winit backend");
+                    run_winit_backend(config)?;
+                }
+            }
+            #[cfg(not(feature = "udev"))]
+            {
+                if is_tty {
+                    error!("Auto-detected TTY but udev backend not compiled. Enable with --features udev");
+                    Err("udev backend not available")?;
+                } else {
+                    info!("Auto-detected existing display, using winit backend");
+                    run_winit_backend(config)?;
+                }
+            }
+        }
+        Some(other) => {
+            error!("Unknown backend: {}", other);
+            print_usage();
+            Err("Invalid backend")?;
+        }
     }
 
     Ok(())
+}
+
+fn print_usage() {
+    eprintln!("Usage: sparkle [--winit|--tty|--udev]");
+    eprintln!("  --winit    Run nested in existing Wayland/X11 session");
+    eprintln!("  --tty      Run on bare metal TTY (udev/drm/libseat)");
+    eprintln!("  --udev     Same as --tty");
+    eprintln!("  (no args)  Auto-detect backend");
+    eprintln!();
+    eprintln!("CLI commands:");
+    eprintln!("  sparkle msg <command>  Send IPC command to running compositor");
 }
 
 fn create_default_config() {
