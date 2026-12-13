@@ -23,7 +23,7 @@ mod tests {
         let json = serde_json::to_string(&req).unwrap();
         assert_eq!(json, r#"{"type":"FocusWindow","id":"win-1"}"#);
 
-        let req = IpcRequest::CameraControl { action: CameraAction::Pan, delta_x: 10.0, delta_y: 20.0 };
+        let req = IpcRequest::CameraControl { action: CameraAction::Pan { dx: 10.0, dy: 20.0 } };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("CameraControl"));
         assert!(json.contains("Pan"));
@@ -93,7 +93,7 @@ mod tests {
             IpcRequest::FocusWorkspace { index: 2 },
             IpcRequest::FocusWindow { id: "win-1".to_string() },
             IpcRequest::CloseWindow { id: "win-2".to_string() },
-            IpcRequest::CameraControl { action: CameraAction::ZoomIn, delta_x: 0.0, delta_y: 0.0 },
+            IpcRequest::CameraControl { action: CameraAction::ZoomIn },
             IpcRequest::ReloadConfig,
             IpcRequest::Subscribe { events: true },
         ];

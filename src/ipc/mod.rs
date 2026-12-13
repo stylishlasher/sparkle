@@ -30,10 +30,6 @@ pub enum IpcRequest {
     CloseWindow { id: String },
     CameraControl {
         action: CameraAction,
-        #[serde(default)]
-        delta_x: f32,
-        #[serde(default)]
-        delta_y: f32,
     },
     ReloadConfig,
     Subscribe { events: bool },
@@ -42,7 +38,7 @@ pub enum IpcRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub enum CameraAction {
-    Pan,
+    Pan { dx: f32, dy: f32 },
     ZoomIn,
     ZoomOut,
     Reset,
@@ -141,8 +137,13 @@ impl IpcState {
     }
 }
 
-/// Get socket path: $XDG_RUNTIME_DIR/sparkle-$WAYLAND_DISPLAY.sock
+/// Get socket path: $SPARKLE_SOCKET or $XDG_RUNTIME_DIR/sparkle-$WAYLAND_DISPLAY.sock
 pub fn get_socket_path() -> PathBuf {
+    // First check SPARKLE_SOCKET env var (set by compositor)
+    if let Ok(socket) = std::env::var("SPARKLE_SOCKET") {
+        return PathBuf::from(socket);
+    }
+    
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
         .or_else(|_| std::env::var("TMPDIR"))
         .or_else(|_| std::env::var("TEMP"))
@@ -154,7 +155,11 @@ pub fn get_socket_path() -> PathBuf {
 }
 
 /// Handle a single client connection (blocking, runs in event loop)
-fn handle_connection(mut stream: UnixStream, ipc_state: Arc<IpcState>) -> anyhow::Result<()> {
+fn handle_connection(
+    mut stream: UnixStream, 
+    ipc_state: Arc<IpcState>,
+    sparkle_state: Arc<std::sync::Mutex<Option<SparkleState>>>
+) -> anyhow::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     let mut subscribed = false;
@@ -188,15 +193,23 @@ fn handle_connection(mut stream: UnixStream, ipc_state: Arc<IpcState>) -> anyhow
             continue;
         }
 
-        // Handle other requests (stub - returns Ok for now)
-        let response = handle_request(request);
+        // Handle other requests with full implementation
+        let mut state_guard = sparkle_state.lock().unwrap();
+        let state = match state_guard.as_mut() {
+            Some(s) => s,
+            None => {
+                let resp = IpcResponse::Error { message: "Compositor not initialized".to_string() };
+                let response_json = serde_json::to_string(&resp)?;
+                stream.write_all((response_json + "\n").as_bytes())?;
+                stream.flush()?;
+                continue;
+            }
+        };
+
+        let response = handle_request_full(request, state);
         let response_json = serde_json::to_string(&response)?;
         stream.write_all((response_json + "\n").as_bytes())?;
         stream.flush()?;
-    }
-
-    if subscribed {
-        // Note: In a real implementation, we'd need to identify and remove this specific stream
     }
 
     stream.shutdown(Shutdown::Both)?;
@@ -205,6 +218,7 @@ fn handle_connection(mut stream: UnixStream, ipc_state: Arc<IpcState>) -> anyhow
 
 /// Handle IPC request (stub - returns Ok for now)
 fn handle_request(request: IpcRequest) -> IpcResponse {
+    // This is kept for backward compatibility but should not be used
     match request {
         IpcRequest::GetWorkspaces => IpcResponse::Workspaces { workspaces: vec![] },
         IpcRequest::GetActiveLayout => IpcResponse::ActiveLayout { mode: "Tiling".to_string() },
@@ -289,7 +303,7 @@ fn handle_request(request: IpcRequest) -> IpcResponse {
         IpcRequest::CloseWindow { id } => {
             IpcResponse::Ok
         }
-        IpcRequest::CameraControl { action: _, delta_x: _, delta_y: _ } => {
+        IpcRequest::CameraControl { action: _ } => {
             IpcResponse::Ok
         }
         IpcRequest::ReloadConfig => {
@@ -320,6 +334,7 @@ pub fn start_ipc_server(event_loop: &mut smithay::reexports::calloop::EventLoop<
 
     let ipc_state = Arc::new(IpcState::new(socket_path.clone()));
     let ipc_state_clone = ipc_state.clone();
+    let sparkle_state_clone = Arc::new(std::sync::Mutex::new(None));
 
     // Insert into calloop event loop
     event_loop.handle().insert_source(
@@ -330,8 +345,9 @@ pub fn start_ipc_server(event_loop: &mut smithay::reexports::calloop::EventLoop<
                 match stream {
                     Ok(stream) => {
                         let ipc_state = ipc_state_clone.clone();
+                        let sparkle_state = sparkle_state_clone.clone();
                         // Handle connection directly in event loop (blocks briefly but acceptable for simple IPC)
-                        if let Err(e) = handle_connection(stream, ipc_state) {
+                        if let Err(e) = handle_connection(stream, ipc_state, sparkle_state) {
                             debug!("IPC connection error: {}", e);
                         }
                     }

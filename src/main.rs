@@ -165,10 +165,13 @@ fn run_winit_backend(config: crate::config::luau::Config, event_loop: &'static m
     // Create shared state for IPC (using Mutex for thread safety)
     let sparkle_state_shared = Arc::new(Mutex::new(None::<SparkleState>));
 
-    // Create compositor state
+    // Create compositor state - this creates the Wayland listener and socket
     let state = SparkleState::new(config.clone(), event_loop, display)?;
 
-    // Start IPC server integrated with calloop
+    // Set WAYLAND_DISPLAY to our socket name, so child processes connect to Sparkle
+    unsafe { std::env::set_var("WAYLAND_DISPLAY", &state.socket_name) };
+
+    // Start IPC server integrated with calloop (now uses correct socket name)
     let socket_path = crate::ipc::start_ipc_server(event_loop, sparkle_state_shared.clone())?;
     info!("IPC socket: {:?}", socket_path);
 
@@ -401,14 +404,14 @@ fn parse_msg_args(args: &[String]) -> Result<IpcRequest, Box<dyn std::error::Err
                     "pan" => {
                         let dx = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0.0);
                         let dy = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-                        crate::ipc::CameraAction::Pan
+                        crate::ipc::CameraAction::Pan { dx, dy }
                     }
                     "zoom-in" => crate::ipc::CameraAction::ZoomIn,
                     "zoom-out" => crate::ipc::CameraAction::ZoomOut,
                     "reset" => crate::ipc::CameraAction::Reset,
                     _ => return Err("Unknown camera action".into()),
                 };
-                Ok(IpcRequest::CameraControl { action, delta_x: 0.0, delta_y: 0.0 })
+                Ok(IpcRequest::CameraControl { action })
             }
         }
         "reload-config" => Ok(IpcRequest::ReloadConfig),
