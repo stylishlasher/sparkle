@@ -3,7 +3,7 @@ use crate::layout::{KeyAction, LayoutEngine, LayoutMode, WindowGeometry, Workspa
 use smithay::backend::renderer::{
     damage::OutputDamageTracker,
 };
-use smithay::backend::input::{Event, InputBackend, InputEvent};
+use smithay::backend::input::{Event, InputBackend, InputEvent, PointerMotionEvent};
 use smithay::backend::input::{
     KeyboardKeyEvent, PointerButtonEvent, PointerAxisEvent, AbsolutePositionEvent,
     ButtonState, Axis, AxisSource,
@@ -31,9 +31,9 @@ use std::collections::HashMap;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use smithay::utils::{Clock, Monotonic};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const ANIMATION_DURATION: Duration = Duration::from_millis(180);
 
@@ -83,6 +83,10 @@ pub struct SparkleState {
     
     // Foreign toplevel handles for tracking windows
     pub toplevel_handles: HashMap<String, ForeignToplevelHandle>,
+
+    // Current logical pointer position. libinput in TTY mode emits relative
+    // motion, so the compositor needs to track the absolute location itself.
+    pub pointer_location: Point<f64, Logical>,
 
     // Udev backend data (for TTY mode)
     #[cfg(feature = "udev")]
@@ -165,6 +169,7 @@ impl SparkleState {
             window_ids: HashMap::new(),
             next_window_id: 1,
             toplevel_handles: HashMap::new(),
+            pointer_location: Point::from((0.0, 0.0)),
             udev_data: None,
             running: Arc::new(AtomicBool::new(true)),
             clock: Clock::new(),
@@ -374,7 +379,7 @@ impl SparkleState {
         self.animating
     }
 
-    pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+    pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) -> bool {
         use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
         use smithay::utils::SERIAL_COUNTER;
 
@@ -404,13 +409,39 @@ impl SparkleState {
                     );
                 }
             }
+            InputEvent::PointerMotion { event, .. } => {
+                let serial = SERIAL_COUNTER.next_serial();
+                let delta = PointerMotionEvent::delta(&event);
+                let new_location = self.clamp_pointer_location(self.pointer_location + delta);
+                let moved = new_location != self.pointer_location;
+                self.pointer_location = new_location;
+
+                if let Some(pointer) = self.seat.get_pointer() {
+                    let under = self.surface_under(new_location);
+
+                    pointer.motion(
+                        self,
+                        under,
+                        &MotionEvent {
+                            location: new_location,
+                            serial,
+                            time: event.time(),
+                        },
+                    );
+                    pointer.frame(self);
+                }
+
+                return moved;
+            }
             InputEvent::PointerMotionAbsolute { event, .. } => {
                 let output = self.space.outputs().next().cloned();
 
                 if let Some(output) = output
                     && let Some(output_geo) = self.space.output_geometry(&output)
                 {
-                    let pos = AbsolutePositionEvent::position_transformed(&event, output_geo.size) + output_geo.loc.to_f64();
+                    let raw_pos = AbsolutePositionEvent::position_transformed(&event, output_geo.size) + output_geo.loc.to_f64();
+                    let pos = self.clamp_pointer_location(raw_pos);
+                    self.pointer_location = pos;
 
                     let serial = SERIAL_COUNTER.next_serial();
 
@@ -428,12 +459,16 @@ impl SparkleState {
                         );
                         pointer.frame(self);
                     }
+
+                    return pos != raw_pos;
                 }
+
+                return false;
             }
             InputEvent::PointerButton { event, .. } => {
                 let pointer = match self.seat.get_pointer() {
                     Some(pointer) => pointer,
-                    None => return,
+                    None => return false,
                 };
                 let keyboard = self.seat.get_keyboard();
 
@@ -527,6 +562,36 @@ impl SparkleState {
             }
             _ => {}
         }
+
+        false
+    }
+
+    /// Clamp a logical pointer location to the first mapped output.
+    fn clamp_pointer_location(&self, location: Point<f64, Logical>) -> Point<f64, Logical> {
+        let output = match self.space.outputs().next().cloned() {
+            Some(output) => output,
+            None => return location,
+        };
+
+        let Some(output_geometry) = self.space.output_geometry(&output) else {
+            return location;
+        };
+
+        Point::from((
+            location
+                .x
+                .clamp(output_geometry.loc.x as f64, (output_geometry.loc.x + output_geometry.size.w) as f64),
+            location
+                .y
+                .clamp(output_geometry.loc.y as f64, (output_geometry.loc.y + output_geometry.size.h) as f64),
+        ))
+    }
+
+    /// Stop both the event loop and the backend-specific running flag.
+    pub fn request_exit(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        self.loop_signal.stop();
+        info!("Exit requested");
     }
 
     fn handle_keyboard_shortcut(&mut self, keycode: u32) {
@@ -549,6 +614,15 @@ impl SparkleState {
         let is_alt = modifiers.alt;
 
         match (keycode, is_super, is_shift, is_ctrl, is_alt) {
+            // Emergency exits, useful when a client or rendering backend hangs.
+            // Ctrl + Alt + Backspace
+            (14, false, false, true, true) => {
+                self.request_exit();
+            }
+            // Super + Shift + E
+            (26, true, true, false, false) => {
+                self.request_exit();
+            }
             // Super + Return: Spawn terminal
             (36, true, false, false, false) => {
                 self.spawn_terminal();
@@ -636,9 +710,14 @@ impl SparkleState {
 
     fn spawn_terminal(&self) {
         let terminal = self.config.terminal.clone();
-        std::process::Command::new(&terminal)
-            .spawn()
-            .ok();
+        if let Err(err) = std::process::Command::new(&terminal).spawn() {
+            error!(
+                "Failed to start terminal {:?}: {} (WAYLAND_DISPLAY={:?})",
+                terminal,
+                err,
+                std::env::var("WAYLAND_DISPLAY").ok()
+            );
+        }
     }
 
     fn close_focused_window(&mut self) {

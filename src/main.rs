@@ -60,18 +60,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Config loaded: layout_mode={:?}", config.layout_mode);
 
     // Determine backend from command line argument or auto-detect
-    let args: Vec<String> = env::args().collect();
+    let (exit_after, args) = extract_exit_after(env::args().collect())?;
     let backend = args.get(1).map(|s| s.as_str());
 
     match backend {
         Some("--winit") => {
             info!("Using winit backend (nested mode)");
-            run_winit_backend(config, event_loop)?;
+            run_winit_backend(config, event_loop, exit_after)?;
         }
         #[cfg(feature = "udev")]
         Some("--tty") | Some("--udev") => {
             info!("Using udev/drm backend (TTY mode)");
-            run_udev_backend(config, event_loop)?;
+            run_udev_backend(config, event_loop, exit_after)?;
         }
         #[cfg(not(feature = "udev"))]
         Some("--tty") | Some("--udev") => {
@@ -88,10 +88,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 if is_tty {
                     info!("Auto-detected TTY, using udev/drm backend");
-                    run_udev_backend(config, event_loop)?;
+                    run_udev_backend(config, event_loop, exit_after)?;
                 } else {
                     info!("Auto-detected existing display, using winit backend");
-                    run_winit_backend(config, event_loop)?;
+                    run_winit_backend(config, event_loop, exit_after)?;
                 }
             }
             #[cfg(not(feature = "udev"))]
@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err("udev backend not available")?;
                 } else {
                     info!("Auto-detected existing display, using winit backend");
-                    run_winit_backend(config, event_loop)?;
+                    run_winit_backend(config, event_loop, exit_after)?;
                 }
             }
         }
@@ -116,14 +116,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn print_usage() {
-    eprintln!("Usage: sparkle [--winit|--tty|--udev]");
+    eprintln!("Usage: sparkle [--winit|--tty|--udev] [--exit-after <seconds>]");
     eprintln!("  --winit    Run nested in existing Wayland/X11 session");
     eprintln!("  --tty      Run on bare metal TTY (udev/drm/libseat)");
     eprintln!("  --udev     Same as --tty");
     eprintln!("  (no args)  Auto-detect backend");
+    eprintln!("  --exit-after <seconds>  Stop the compositor after a timeout (testing)");
     eprintln!();
     eprintln!("CLI commands:");
     eprintln!("  sparkle msg <command>  Send IPC command to running compositor");
+}
+
+/// Extract `--exit-after <seconds>` from the process arguments.
+///
+/// Returns the parsed timeout and the remaining arguments with the flag and
+/// its value removed, so backend detection is unaffected by placement.
+fn extract_exit_after(
+    input: Vec<String>,
+) -> Result<(Option<u64>, Vec<String>), Box<dyn std::error::Error>> {
+    let mut args = input;
+    let mut exit_after = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        if args[index] == "--exit-after" {
+            let Some(value) = args.get(index + 1) else {
+                return Err("--exit-after requires a positive number of seconds".into());
+            };
+            let seconds = value.parse::<u64>().map_err(|err| {
+                format!("invalid --exit-after value {:?}: {}", value, err)
+            })?;
+
+            exit_after = Some(seconds);
+            args.drain(index..=index + 1);
+            continue;
+        }
+
+        index += 1;
+    }
+
+    Ok((exit_after, args))
+}
+
+pub(crate) fn schedule_exit_timeout(
+    event_loop: &EventLoop<SparkleState>,
+    exit_after: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(seconds) = exit_after {
+        info!("Compositor will exit after {} seconds", seconds);
+
+        event_loop
+            .handle()
+            .insert_source(Timer::from_duration(Duration::from_secs(seconds)), move |_, _, state| {
+                state.request_exit();
+                TimeoutAction::Drop
+            })?;
+    }
+
+    Ok(())
 }
 
 fn create_default_config() {
@@ -162,7 +212,11 @@ fn window_size_with_fallback(size: Size<i32, Physical>) -> Size<i32, Physical> {
     }
 }
 
-fn run_winit_backend(config: crate::config::luau::Config, event_loop: &'static mut EventLoop<SparkleState>) -> Result<(), Box<dyn std::error::Error>> {
+fn run_winit_backend(
+    config: crate::config::luau::Config,
+    event_loop: &'static mut EventLoop<SparkleState>,
+    exit_after: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Create wayland display
     let display: smithay::reexports::wayland_server::Display<SparkleState> = 
         smithay::reexports::wayland_server::Display::new()?;
@@ -238,7 +292,9 @@ fn run_winit_backend(config: crate::config::luau::Config, event_loop: &'static m
                 state.arrange_current_workspace();
                 state.apply_layout_to_windows();
             }
-            WinitEvent::Input(event) => state.process_input_event(event),
+            WinitEvent::Input(event) => {
+                let _pointer_moved = state.process_input_event(event);
+            }
             WinitEvent::Redraw => {
                 let size = backend.window_size();
                 if size.w <= 0 || size.h <= 0 {
@@ -329,9 +385,18 @@ fn run_winit_backend(config: crate::config::luau::Config, event_loop: &'static m
     )?;
 
     info!("Entering main event loop");
+
+    // The event loop data is SparkleState, so request_exit() stops both the
+    // nested compositor and the event loop.
+    crate::schedule_exit_timeout(event_loop, exit_after)?;
+
     event_loop.run(None, &mut state, move |_| {})?;
 
-    Ok(())
+    // Skip libc exit handlers: EGL debug logging can run after tracing's
+    // thread-local storage is destroyed and panic during shutdown.
+    unsafe {
+        libc::_exit(0);
+    }
 }
 
 fn spawn_client() {

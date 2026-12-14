@@ -62,12 +62,14 @@ cargo build --release
 ```
 
 #### Distribution Packages
-| Distribution | Command |
-|--------------|---------|
-| **Void Linux** | `xbps-install -S sparkle` |
-| **Arch Linux** | `pacman -S sparkle` (AUR) / `makepkg -si` |
-| **Fedora** | `dnf install sparkle` |
-| **NixOS** | `nix run github:stylishlasher/sparkle` or add to `configuration.nix` |
+Build these locally from the files in `packaging/`:
+
+| Distribution | Local build command |
+|--------------|---------------------|
+| **Void Linux** | `cd void-packages && ./xbps-src pkg sparkle` (template: `packaging/void/template`) |
+| **Arch Linux** | `cd packaging/arch && makepkg -si` |
+| **Fedora** | `cd packaging/fedora && rpmbuild -ba sparkle.spec` |
+| **NixOS** | `nix run github:stylishlasher/sparkle` |
 
 ### Running
 
@@ -80,6 +82,9 @@ sparkle --winit
 
 # Bare metal TTY mode (requires seatd/logind)
 sparkle --tty
+
+# Stop automatically after 20 seconds (testing/smoke runs)
+sparkle --tty --exit-after 20
 ```
 
 ---
@@ -103,6 +108,12 @@ sparkle --tty
 | `Super + Shift + Q` | Close focused window |
 | `Super + F` | Toggle fullscreen |
 | `Super + Shift + F` | Toggle floating |
+
+### Emergency Exit
+| Binding | Action |
+|---------|--------|
+| `Ctrl + Alt + Backspace` | Stop compositor immediately |
+| `Super + Shift + E` | Stop compositor immediately |
 
 ### Focus & Movement (Vim-style)
 | Binding | Action |
@@ -456,12 +467,14 @@ cargo build --release
 ```
 
 #### Пакеты дистрибутивов
-| Дистрибутив | Команда |
-|-------------|---------|
-| **Void Linux** | `xbps-install -S sparkle` |
-| **Arch Linux** | `pacman -S sparkle` (AUR) / `makepkg -si` |
-| **Fedora** | `dnf install sparkle` |
-| **NixOS** | `nix run github:stylishlasher/sparkle` или в `configuration.nix` |
+Соберите локально из файлов в `packaging/`:
+
+| Дистрибутив | Команда локальной сборки |
+|-------------|--------------------------|
+| **Void Linux** | `cd void-packages && ./xbps-src pkg sparkle` (шаблон: `packaging/void/template`) |
+| **Arch Linux** | `cd packaging/arch && makepkg -si` |
+| **Fedora** | `cd packaging/fedora && rpmbuild -ba sparkle.spec` |
+| **NixOS** | `nix run github:stylishlasher/sparkle` |
 
 ### Запуск
 

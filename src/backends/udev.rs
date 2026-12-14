@@ -551,6 +551,7 @@ pub fn switch_virtual_terminal(state: &mut SparkleState, vt: i32) -> std::result
 pub fn run_udev_backend(
     config: crate::config::luau::Config,
     event_loop: &'static mut EventLoop<SparkleState>,
+    exit_after: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let display = Display::new()?;
 
@@ -606,6 +607,17 @@ pub fn run_udev_backend(
 
     let mut state = SparkleState::new_udev(config.clone(), event_loop, display, udev_data, loop_signal)?;
 
+    // Export the Wayland socket before spawning autostart/terminal processes,
+    // otherwise clients fail with "no compositor running".
+    unsafe {
+        std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
+    }
+    info!("Wayland socket: {}", state.socket_name);
+
+    // Start the NDJSON IPC server on the event loop.
+    let ipc_socket_path = crate::ipc::start_ipc_server(event_loop)?;
+    info!("IPC socket: {:?}", ipc_socket_path);
+
     crate::config::luau::execute_autostart(&config);
 
     let udev_backend = UdevBackend::new(&state.seat_name())?;
@@ -641,7 +653,31 @@ pub fn run_udev_backend(
                 }
             }
 
-            data.process_input_event(event);
+            let pointer_moved = data.process_input_event(event);
+            if pointer_moved {
+                let surfaces = data
+                    .udev_data
+                    .as_ref()
+                    .map(|udev_data| {
+                        udev_data
+                            .lock()
+                            .backends
+                            .iter()
+                            .flat_map(|(node, backend)| {
+                                backend
+                                    .surfaces
+                                    .keys()
+                                    .map(|crtc| (*node, *crtc))
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+
+                for (node, crtc) in surfaces {
+                    data.schedule_render(node, Some(crtc), Duration::from_millis(0));
+                }
+            }
         })?;
 
     let mut libinput_context_for_session = libinput_context.clone();
@@ -779,6 +815,10 @@ pub fn run_udev_backend(
 
     info!("Entering udev main loop");
 
+    // The event loop data itself is SparkleState, so request_exit() stops
+    // both the loop signal and the backend running flag.
+    crate::schedule_exit_timeout(event_loop, exit_after)?;
+
     while state.running.load(Ordering::SeqCst) {
         let result = event_loop.dispatch(Some(Duration::from_millis(16)), &mut state);
         if let Err(err) = result {
@@ -791,7 +831,11 @@ pub fn run_udev_backend(
         }
     }
 
-    Ok(())
+    // Skip libc exit handlers: EGL debug logging can run after tracing's
+    // thread-local storage is destroyed and panic during shutdown.
+    unsafe {
+        libc::_exit(0);
+    }
 }
 
 fn update_shm_formats(state: &mut SparkleState) {
@@ -906,6 +950,7 @@ impl SparkleState {
             window_ids: HashMap::new(),
             next_window_id: 1,
             toplevel_handles: HashMap::new(),
+            pointer_location: smithay::utils::Point::from((0.0, 0.0)),
             udev_data: Some(Arc::new(Mutex::new(udev_data))),
             running: Arc::new(AtomicBool::new(true)),
             clock: Clock::new(),
@@ -1136,6 +1181,13 @@ impl SparkleState {
             output.change_current_state(Some(wl_mode), None, None, Some(position));
             self.space.map_output(&output, position);
             self.outputs.insert(output.name(), output.clone());
+
+            // Start the pointer in the middle of the first output instead of
+            // leaving it stuck in the top-left corner until the first event.
+            self.pointer_location = Point::from((
+                position.x as f64 + wl_mode.size.w as f64 / 2.0,
+                position.y as f64 + wl_mode.size.h as f64 / 2.0,
+            ));
 
             output.user_data().insert_if_missing(|| UdevOutputId {
                 device_id: node,
@@ -1501,11 +1553,7 @@ impl SparkleState {
             None => return,
         };
 
-        let pointer_location = self
-            .seat
-            .get_pointer()
-            .map(|pointer| pointer.current_location())
-            .unwrap_or_default();
+        let pointer_location = self.pointer_location;
 
         let output_geometry = self
             .space
